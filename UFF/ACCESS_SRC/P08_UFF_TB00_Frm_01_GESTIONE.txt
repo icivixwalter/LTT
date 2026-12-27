@@ -1,0 +1,77 @@
+Private Sub Form_Load()
+    Me!CBO_ANNO = fAnno(): Me!CBO_RUOTA = "(tutte)"
+    Concorsi
+    Servizio "NAVIGAZIONE"
+End Sub
+
+Private Sub Form_Timer()
+    Me!LBL_ORA.Caption = Format(Now(), "hh:nn:ss")
+End Sub
+
+' Mostra le pagine del servizio scelto e solo le caselle che servono
+Private Sub Servizio(ByVal nome As String)
+    Dim p As Page, primo As Integer
+    primo = -1
+    For Each p In Me!TAB_PAGINE.Pages
+        If p.Tag = nome Then p.Visible = True: If primo < 0 Then primo = p.PageIndex
+    Next
+    Me!TAB_PAGINE = primo
+    For Each p In Me!TAB_PAGINE.Pages: If p.Tag <> nome Then p.Visible = False
+    Next
+    Me!BOX_SCELTO.Left = Me("CMD_" & nome).Left - 50
+    Me!CBO_ANNO.Enabled = (nome = "NAVIGAZIONE"): Me!CBO_CONCORSO.Enabled = (nome = "NAVIGAZIONE"): Me!CBO_RUOTA.Enabled = (nome = "NAVIGAZIONE"): Me!TXT_NUMERI.Enabled = (nome = "NAVIGAZIONE")
+    Me!CMD_SCARICA.Visible = (nome = "ARCHIVIO"): Me!CMD_RILEGGI.Visible = (nome = "ARCHIVIO")
+End Sub
+
+Private Sub Concorsi()
+    Me!CBO_CONCORSO.RowSource = "SELECT DATA_ESTR, NRO_ANNO, Format(DATA_ESTR,'dd/mm/yyyy') FROM P08_UFF_TB01_QrySlc_10_GIORNI WHERE ANNO=" & Nz(Me!CBO_ANNO, 0) & " ORDER BY DATA_ESTR DESC"
+    Me!CBO_CONCORSO = Me!CBO_CONCORSO.ItemData(0)
+    Applica
+End Sub
+
+Private Sub Applica()
+    Dim i As Integer
+    Filtra Me!CBO_ANNO, Me!CBO_CONCORSO, Me!CBO_RUOTA, Me!TXT_NUMERI
+    For i = 1 To 4: Me("Sfr_" & Format(i, "00")).Form.Requery: Next
+End Sub
+
+Private Sub CBO_ANNO_AfterUpdate()
+    Concorsi
+End Sub
+Private Sub CBO_CONCORSO_AfterUpdate()
+    Applica: Me!TAB_PAGINE = 1
+End Sub
+Private Sub CBO_RUOTA_AfterUpdate()
+    Applica
+End Sub
+Private Sub TXT_NUMERI_AfterUpdate()
+    Applica: Me!TAB_PAGINE = 2
+End Sub
+
+Private Sub CMD_NAVIGAZIONE_Click()
+    Servizio "NAVIGAZIONE"
+End Sub
+Private Sub CMD_CONTROLLI_Click()
+    Servizio "CONTROLLI"
+End Sub
+Private Sub CMD_ARCHIVIO_Click()
+    Servizio "ARCHIVIO"
+End Sub
+
+Private Sub CMD_SCARICA_Click()
+    Lavora True
+End Sub
+Private Sub CMD_RILEGGI_Click()
+    Lavora False
+End Sub
+Private Sub Lavora(ByVal daInternet As Boolean)
+    Dim s As String, i As Integer
+    s = UffScarica(daInternet)
+    Me!CBO_ANNO.Requery: Concorsi
+    For i = 5 To 10: Me("Sfr_" & Format(i, "00")).Form.Requery: Next
+    MsgBox s, vbInformation, "ARCHIVIO UFFICIALE"
+End Sub
+
+Private Sub CMD_CHIUDI_Click()
+    DoCmd.Close acForm, Me.Name
+End Sub

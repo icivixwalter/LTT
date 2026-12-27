@@ -1,0 +1,38 @@
+# REPOSITORY PUBBLICA https://github.com/icivixwalter/LTT (vecchio lotto, C:\CASA\LTT\LTT)
+# Adattato il 2026-12-27 dal gitignore dell'utente. Si esclude tutto e si riammettono solo le cartelle utili:
+# la griglia e' nel README_LTT.MD, sezione GITHUB. Una cartella nuova va su GitHub solo se si aggiunge qui.
+/*
+
+# --- CIO' CHE VA SU GITHUB ---
+!/.gitignore
+!/README_LTT.MD
+!/TODO_LTT.md
+!/DONE_LTT.md
+!/UFF/
+!/CSV/
+!/BAT/
+!/ACCESS_SRC/
+!/HTML/
+
+# --- MAI SU GITHUB, in qualunque cartella: salvataggi, database, log, file del PC ---
+SALVATAGGI/
+*BACKUP*
+MDB/
+*.mdb
+*.mde
+*.accdb
+*.accde
+*.ldb
+*.laccdb
+*.rar
+*.7z
+*.GE614
+LOG/
+*.log
+*.sublime-workspace
+*.exe
+*.pdb
+*.sqlite
+
+# pagina generata: si ricostruisce con HTML\APRI_LTT_HTML.bat (regola 2.8 del master)
+/HTML/LTT.html

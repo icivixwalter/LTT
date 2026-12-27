@@ -1,0 +1,280 @@
+Option Compare Database
+Option Explicit
+' PARAMETRI DELLE DATE DI ARCHIVI LOTTO (utente, 2026-12-27)
+' Un solo posto per DATA INIZIO, DATA FINE, ESTRAZIONE e AttEst, per ambi, terni e quaterne.
+' AttEst spento  = il controllo va da DATA INIZIO a DATA FINE.
+' AttEst acceso  = il controllo guarda solo la data di ESTRAZIONE e la tabella mostra solo gli estratti di quella data.
+' Le date si salvano in UTIL_Tb10_PARAM_LOTTO (restano) e in UTIL_Tb10_PARAM_LOTTO_TMP (la legge il controllo).
+Private Const GEST As String = "AAGESTFrm01_N01_GESTIONI"
+Private Const MASC As String = "GESTLOTTO_Frm01_M01_ARCHIVI_md_schede"
+Private mInCorso As Boolean          ' vero mentre gira un controllo
+Private mSenza As Boolean            ' vero = filtro della data tolto con il doppio clic, AttEst resta acceso
+
+' Inizio dei nomi dei campi dei parametri, linguetta per linguetta (0 = AMBO ARCHIVI ... 4 = QUATERNE ARCHIVI)
+Public Function PAR_Campo(ByVal nPag As Long) As String
+    PAR_Campo = Choose(nPag + 1, "AMB_ARCHIVIO", "AMB_ARCHIVIO_NON_ESTRATTI", "TERN_ARCHIVIO", "TERN_ARCHIVIO_NON_ESTRATTI", "QUAT_ARCHIVIO")
+End Function
+
+Public Function PAR_Sql(ByVal d As Date) As String
+    PAR_Sql = "#" & Format$(d, "mm\/dd\/yyyy") & "#"
+End Function
+
+' Elenco delle date di estrazione dal 1939, la piu' recente in cima
+Public Function PAR_Elenco() As String
+    PAR_Elenco = "SELECT ESTRAZIONE FROM TbDATI_ORDINATI GROUP BY ESTRAZIONE ORDER BY ESTRAZIONE DESC"
+End Function
+
+' Il controllo accetta solo date in cui c'e' stata un'estrazione: la data inizio va alla prima seguente, la data fine all'ultima precedente
+Public Function PAR_Vicina(ByVal d As Date, ByVal bAvanti As Boolean) As Date
+    Dim v As Variant
+    If bAvanti Then v = DMin("ESTRAZIONE", "TbDATI_ORDINATI", "ESTRAZIONE>=" & PAR_Sql(d)) Else v = DMax("ESTRAZIONE", "TbDATI_ORDINATI", "ESTRAZIONE<=" & PAR_Sql(d))
+    If IsNull(v) Then
+        If bAvanti Then v = DMax("ESTRAZIONE", "TbDATI_ORDINATI") Else v = DMin("ESTRAZIONE", "TbDATI_ORDINATI")
+    End If
+    PAR_Vicina = v
+End Function
+
+' Salva il periodo di un tipo (0-4) nelle due tabelle
+Public Sub PAR_SalvaTipo(ByVal nPag As Long, ByVal dDal As Date, ByVal dAl As Date)
+    Dim t As Variant
+    For Each t In Array("UTIL_Tb10_PARAM_LOTTO", "UTIL_Tb10_PARAM_LOTTO_TMP")
+        CurrentDb.Execute "UPDATE " & t & " SET " & PAR_Campo(nPag) & "_DATA_INIZ=" & PAR_Sql(dDal) & ", " & PAR_Campo(nPag) & "_DATA_FIN=" & PAR_Sql(dAl), dbFailOnError
+    Next
+End Sub
+
+' Salva lo stesso periodo per tutti i tipi
+Public Sub PAR_SalvaTutti(ByVal dDal As Date, ByVal dAl As Date)
+    Dim i As Long, t As Variant
+    For i = 0 To 4: PAR_SalvaTipo i, dDal, dAl: Next
+    For Each t In Array("UTIL_Tb10_PARAM_LOTTO", "UTIL_Tb10_PARAM_LOTTO_TMP")
+        CurrentDb.Execute "UPDATE " & t & " SET DATA_INIZ=" & PAR_Sql(dDal) & ", DATA_FIN=" & PAR_Sql(dAl), dbFailOnError
+    Next
+End Sub
+
+' Sistema i parametri vecchi: inizio portato a un giorno di estrazione, fine all'ultima estrazione in archivio
+Public Function PAR_Sistema() As String
+    Dim i As Long, d As Date, u As Date, s As String
+    u = DMax("ESTRAZIONE", "TbDATI_ORDINATI")
+    For i = 0 To 4
+        d = PAR_Vicina(DLookup(PAR_Campo(i) & "_DATA_INIZ", "UTIL_Tb10_PARAM_LOTTO"), True)
+        PAR_SalvaTipo i, d, u
+        s = s & PAR_Campo(i) & " " & Format$(d, "dd/mm/yyyy") & "-" & Format$(u, "dd/mm/yyyy") & "; "
+    Next
+    PAR_Sistema = s
+End Function
+
+' La maschera ARCHIVI LOTTO, se e' aperta nel gestore
+Public Function PAR_Maschera() As Form
+    On Error Resume Next
+    If CurrentProject.AllForms(GEST).IsLoaded Then
+        If Forms(GEST)!SottForm_Pg_01.Form.Name = MASC Then Set PAR_Maschera = Forms(GEST)!SottForm_Pg_01.Form
+    ElseIf CurrentProject.AllForms(MASC).IsLoaded Then
+        Set PAR_Maschera = Forms(MASC)
+    End If
+End Function
+
+Public Function PAR_InCorso() As Boolean
+    PAR_InCorso = mInCorso
+End Function
+
+' Con date nuove Costr.Codici si puo' ripremere: non e' piu' un doppio clic. Mai mentre un controllo gira
+Public Sub PAR_Sblocca()
+    If Not mInCorso Then CurrentDb.Execute "UPDATE GEST_Tb01_N01_PARAM_OGGETTI_TMP SET TIPOGGETTO='oggetto Cancellato'"
+End Sub
+
+Private Sub Titolo(ByVal s As String)
+    On Error Resume Next
+    Forms(GEST)!LBL_TITOLO_01.Caption = s
+End Sub
+
+' Rilegge dai parametri le date della linguetta aperta
+Public Sub PAR_MostraDate(F As Form)
+    Dim i As Long
+    i = F!TabCtl_01.Value: If i > 4 Then Exit Sub
+    F!Cmb_01_TXT = DLookup(PAR_Campo(i) & "_DATA_INIZ", "UTIL_Tb10_PARAM_LOTTO_TMP")
+    F!Cmb_02_TXT = DLookup(PAR_Campo(i) & "_DATA_FIN", "UTIL_Tb10_PARAM_LOTTO_TMP")
+End Sub
+
+' Le tre caselle mostrano tutte le estrazioni, dal 1939 all'ultima
+Public Sub PAR_Elenchi(F As Form)
+    If F!Cmb_01_TXT.RowSource <> PAR_Elenco() Then F!Cmb_01_TXT.RowSource = PAR_Elenco()
+    If F!Cmb_02_TXT.RowSource <> PAR_Elenco() Then F!Cmb_02_TXT.RowSource = PAR_Elenco()
+    If F!Cmb_03_TXT.RowSource <> PAR_Elenco() Then F!Cmb_03_TXT.RowSource = PAR_Elenco()
+End Sub
+
+' DATA INIZIO o DATA FINE cambiata nella testata: vale per tutti i tipi e resta salvata
+Public Sub PAR_Testata(F As Form)
+    Dim a As Date, b As Date
+    On Error GoTo ERR_
+    If mInCorso Then MsgBox "C'" & Chr$(232) & " un controllo in corso: le date si cambiano alla fine.", vbInformation, "PARAMETRI": PAR_MostraDate F: Exit Sub
+    If Not IsDate(F!Cmb_01_TXT) Or Not IsDate(F!Cmb_02_TXT) Then MsgBox "Scrivi una data, per esempio 07/01/1939.", vbExclamation, "PARAMETRI": PAR_MostraDate F: Exit Sub
+    a = PAR_Vicina(CDate(F!Cmb_01_TXT), True): b = PAR_Vicina(CDate(F!Cmb_02_TXT), False)
+    If a > b Then MsgBox "La DATA INIZIO viene dopo la DATA FINE: rimetto le date di prima.", vbExclamation, "PARAMETRI": PAR_MostraDate F: Exit Sub
+    PAR_SalvaTutti a, b
+    F!Cmb_01_TXT = a: F!Cmb_02_TXT = b
+    PAR_Sblocca
+    Titolo "TUTTI I TIPI: DAL " & Format$(a, "dd/mm/yyyy") & " AL " & Format$(b, "dd/mm/yyyy")
+    Exit Sub
+ERR_:
+    MsgBox Err.Description, vbExclamation, "PARAMETRI"
+End Sub
+
+' ESTRAZIONE scelta, o linguetta cambiata: salva la data e, con AttEst acceso, aggiorna il filtro
+Public Sub PAR_Estrazione(F As Form)
+    Dim d As Date, v As Variant
+    On Error GoTo ERR_
+    If mInCorso Then Exit Sub
+    If IsDate(F!Cmb_03_TXT) Then
+        d = PAR_Vicina(CDate(F!Cmb_03_TXT), False)
+        v = DLookup("ESTRAZIONE", "UTIL_Tb10_PARAM_LOTTO_TMP")
+        If IsNull(v) Then v = 0
+        If CDate(F!Cmb_03_TXT) <> d Then F!Cmb_03_TXT = d
+        CurrentDb.Execute "UPDATE UTIL_Tb10_PARAM_LOTTO_TMP SET ESTRAZIONE=" & PAR_Sql(d) & ", FLAG_ESTRAZIONE=" & IIf(Nz(F!CNT_06, False), "True", "False"), dbFailOnError
+        If CDate(v) <> d Then mSenza = False: PAR_Sblocca
+    Else
+        F!CNT_06 = False
+        CurrentDb.Execute "UPDATE UTIL_Tb10_PARAM_LOTTO_TMP SET FLAG_ESTRAZIONE=False", dbFailOnError
+    End If
+    PAR_Filtra F, False
+    Exit Sub
+ERR_:
+    MsgBox Err.Description, vbExclamation, "PARAMETRI"
+End Sub
+
+' Clic su AttEst
+Public Sub PAR_AttEst(F As Form)
+    Dim i As Long
+    If mInCorso Then
+        F!CNT_06 = DLookup("FLAG_ESTRAZIONE", "UTIL_Tb10_PARAM_LOTTO_TMP")
+        MsgBox "C'" & Chr$(232) & " un controllo in corso: AttEst si cambia alla fine.", vbInformation, "PARAMETRI": Exit Sub
+    End If
+    If Nz(F!CNT_06, False) And Not IsDate(F!Cmb_03_TXT) Then F!CNT_06 = False: MsgBox "Prima scegli la data nella casella ESTRAZIONE.", vbInformation, "PARAMETRI": Exit Sub
+    If Nz(F!CNT_06, False) Then
+        For i = 1 To 5: F.Controls("CNT_0" & i).Value = Null: Next
+    End If
+    mSenza = False
+    PAR_Sblocca
+    PAR_Estrazione F
+End Sub
+
+' Doppio clic su ESTRAZIONE con AttEst acceso: mette il filtro della data; un altro doppio clic lo toglie
+Public Sub PAR_Doppio(F As Form)
+    On Error GoTo ERR_
+    If mInCorso Then Exit Sub
+    If Not Nz(F!CNT_06, False) Then MsgBox "Prima accendi AttEst: il doppio clic mette e toglie il filtro della data.", vbInformation, "PARAMETRI": Exit Sub
+    If Not IsDate(F!Cmb_03_TXT) Then Exit Sub
+    mSenza = Not mSenza
+    PAR_Filtra F, Not mSenza
+    Exit Sub
+ERR_:
+    MsgBox Err.Description, vbExclamation, "PARAMETRI"
+End Sub
+
+' Gli estratti di una data, come condizione per la tabella della linguetta; nEstr = quanti sono
+Private Function FiltroData(ByVal nPag As Long, ByVal d As Date, nEstr As Long) As String
+    Dim r As DAO.Recordset, k As String, s As String
+    nEstr = 0
+    If nPag = 6 Then FiltroData = "ESTRAZIONE=" & PAR_Sql(d): nEstr = DCount("*", "TbDATI_ORDINATI", FiltroData): Exit Function
+    k = Choose(nPag + 1, "ID_AMB", "ID_AMB", "ID_TERN", "ID_TERN", "ID_QUAT")
+    Set r = CurrentDb.OpenRecordset("SELECT DISTINCT " & k & " AS K FROM " & Choose(nPag + 1, "TbAMB_CODICI", "TbAMB_CODICI_NON_ESTRATTI", "TbTERN_CODICI", "TbTERN_CODICI_NON_ESTRATTI", "TbQUAT_CODICI") & " WHERE ESTRAZIONE=" & PAR_Sql(d) & " AND " & k & " Is Not Null", dbOpenSnapshot)
+    Do Until r.EOF: s = s & "," & r!k: nEstr = nEstr + 1: r.MoveNext: Loop
+    r.Close
+    If nEstr = 0 Then s = ",0"
+    FiltroData = k & " IN (" & Mid$(s, 2) & ")"
+End Function
+
+' AttEst acceso: nella linguetta aperta restano solo gli estratti della data. Spento: tornano tutte le righe
+Public Sub PAR_Filtra(F As Form, ByVal bAvviso As Boolean)
+    Dim g As Form, i As Long, n As Long, s As String, d As Date
+    On Error GoTo ERR_
+    F!Cmb_03_TXT.BackColor = IIf(Nz(F!CNT_06, False), vbYellow, vbWhite)
+    F!Cmb_03_TXT.FontWeight = IIf(Nz(F!CNT_06, False), 700, 400)
+    i = F!TabCtl_01.Value
+    If i = 5 Or i > 6 Then Exit Sub
+    If F.Controls("SottForm_Pg_0" & (i + 1)).SourceObject = "" Then Exit Sub
+    Set g = F.Controls("SottForm_Pg_0" & (i + 1)).Form
+    If Nz(F!CNT_06, False) And Not mSenza Then
+        d = CDate(F!Cmb_03_TXT)
+        s = FiltroData(i, d, n)
+        If g.Filter <> s Or Not g.FilterOn Then g.Filter = s: g.FilterOn = True
+        Titolo F!TabCtl_01.Pages(i).Caption & " DEL " & Format$(d, "dd/mm/yyyy") & " : " & n
+        If n = 0 And bAvviso Then MsgBox "Nessun estratto del " & Format$(d, "dd/mm/yyyy") & " in " & F!TabCtl_01.Pages(i).Caption & ".", vbInformation, "PARAMETRI"
+    ElseIf g.FilterOn And (InStr(g.Filter, " IN (") > 0 Or Left$(g.Filter, 11) = "ESTRAZIONE=") Then
+        g.Filter = "": g.FilterOn = False
+        Titolo IIf(mSenza, "FILTRO TOLTO: TUTTE LE RIGHE DI ", "GESTIONE ") & F!TabCtl_01.Pages(i).Caption
+    End If
+    Exit Sub
+ERR_:
+    MsgBox Err.Description, vbExclamation, "PARAMETRI"
+End Sub
+
+' ESTR, CONT, SCEL, GIOC, RN con AttEst acceso: valgono tutti e due i filtri
+Public Sub PAR_Combina(F As Form)
+    Dim g As Form, i As Long, n As Long, s As String
+    If Not Nz(F!CNT_06, False) Or mSenza Then Exit Sub
+    i = F!TabCtl_01.Value: If i > 4 Then Exit Sub
+    Set g = F.Controls("SottForm_Pg_0" & (i + 1)).Form
+    s = FiltroData(i, CDate(F!Cmb_03_TXT), n)
+    If InStr(g.Filter, s) = 0 Then g.Filter = "(" & g.Filter & ") AND " & s: g.FilterOn = True
+End Sub
+
+' Chiamate da LOTTO_Chiama_LeRoutine_pSub prima e dopo un controllo. sRoutine e' una copia: durante il controllo
+' Stop Proc. passa dalla stessa routine e cambia il nome originale (difetto corretto il 2026-12-27).
+' Vero = un controllo sta gia' girando, il secondo non parte
+Public Function PAR_Inizio(ByVal sRoutine As String) As Boolean
+    If Left$(sRoutine, 19) <> "Call Chiama_Routine" Then Exit Function
+    If mInCorso Then PAR_Inizio = True: MsgBox "C'" & Chr$(232) & " gi" & Chr$(224) & " un controllo in corso: fermalo con Stop Proc. o attendi la fine.", vbInformation, "PARAMETRI": Exit Function
+    gsxStop_procedura = ""           ' uno Stop premuto a vuoto non deve fermare questo controllo
+    mInCorso = True
+End Function
+
+' Vero = premuto Stop Proc.; lo leggono i cicli dei calcoli
+Public Function PAR_Fermo() As Boolean
+    PAR_Fermo = (gsxStop_procedura = "Stop Procedura")
+End Function
+
+' Fine, Stop o errore: AttEst, le date e Costr.Codici tornano liberi
+Public Sub PAR_Fine(ByVal sRoutine As String)
+    Dim F As Form, i As Long
+    On Error Resume Next
+    If Left$(sRoutine, 19) <> "Call Chiama_Routine" Then PAR_Sblocca: Exit Sub
+    mInCorso = False: gsxStop_procedura = ""
+    PAR_Sblocca
+    Set F = PAR_Maschera()
+    If F Is Nothing Then Exit Sub
+    i = F!TabCtl_01.Value
+    If i < 5 Then F.Controls("SottForm_Pg_0" & (i + 1)).Form.Requery
+    PAR_Filtra F, True
+End Sub
+
+' A controllo finito in sottofondo: rilegge le tabelle a video senza spostare l'utente
+Public Sub PAR_Aggiorna()
+    Dim F As Form, i As Long
+    On Error Resume Next
+    Set F = PAR_Maschera(): If F Is Nothing Then Exit Sub
+    i = F!TabCtl_01.Value
+    If i < 5 Then F.Controls("SottForm_Pg_0" & (i + 1)).Form.Requery
+    PAR_Filtra F, False
+End Sub
+
+' Costr.Codici: chiede prima quello che i vecchi controlli chiedevano alla fine, poi parte in sottofondo
+' La routine la decide la linguetta aperta: il vecchio elenco dei comandi su AMBI NON ESTRATTI faceva partire i terni (corretto il 2026-12-27)
+Public Sub PAR_Costr(ByVal sRoutine As String)
+    Dim i As Long, s As String, n As Long, F As Form
+    Set F = PAR_Maschera()
+    If F Is Nothing Then i = 9 Else i = F!TabCtl_01.Value
+    If i > 4 Then MsgBox "Scegli prima la linguetta da controllare: ambi, terni o quaterne.", vbInformation, "COSTR.CODICI": ATT_Esito "ANNULLATO: nessuna linguetta di ambi, terni o quaterne aperta.": Exit Sub
+    sRoutine = "Call Chiama_Routine(" & Choose(i + 1, "2", "22", "3", "33", "4") & ")"
+    F!TXT_PORTA_DATI = sRoutine
+    s = Choose(i + 1, "AMBO ARCHIVI", "AMBI NON ESTRATTI", "TERNO ARCHIVI", "TERNO NON ESTRATTI", "QUATERNE ARCHIVI")
+    ATT_Nome "Costr.Codici " & s
+    If DLookup("FLAG_ESTRAZIONE", "UTIL_Tb10_PARAM_LOTTO_TMP") Then
+        s = s & ", solo la data " & Format$(DLookup("ESTRAZIONE", "UTIL_Tb10_PARAM_LOTTO_TMP"), "dd/mm/yyyy")
+    Else
+        s = s & ", dal " & Format$(DLookup(PAR_Campo(i) & "_DATA_INIZ", "UTIL_Tb10_PARAM_LOTTO_TMP"), "dd/mm/yyyy") & " al " & Format$(DLookup(PAR_Campo(i) & "_DATA_FIN", "UTIL_Tb10_PARAM_LOTTO_TMP"), "dd/mm/yyyy")
+    End If
+    n = MsgBox("Controllo in sottofondo: " & s & "." & vbCrLf & vbCrLf & "Alla fine aggiorno anche la tabella di Archivio?" & vbCrLf & "Annulla = non parte.", vbQuestion + vbYesNoCancel, "COSTR.CODICI")
+    If n = vbCancel Then ATT_Esito "ANNULLATO: non è partito niente.": Exit Sub
+    ATT_Passo s
+    ATT_Sfondo sRoutine, IIf(n = vbYes, "SI", "NO")
+End Sub

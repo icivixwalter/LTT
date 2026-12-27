@@ -1,0 +1,3 @@
+//COSA NON SALVARE: una cartella per riga, senza spazi alla fine. Le righe con // non contano
+//esempi:  .\TMP   oppure una sottocartella:  .\UFF\MDB
+//SALVATAGGI e LOG sono escluse sempre. Gli archivi vanno in C:\CASA\LTT\LTT_SOLO_PC\SALVATAGGI

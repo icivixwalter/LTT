@@ -1,0 +1,468 @@
+Option Compare Database
+Option Explicit
+' SERVIZI IN SOTTOFONDO (utente, 2026-12-27)
+' Access fa una cosa alla volta: un servizio lungo lo bloccherebbe. Per questo ogni servizio gira in un secondo Access nascosto,
+' su una copia del gestore; gli archivi (tabelle collegate) sono gli stessi. Il gestore resta libero, si può anche chiudere.
+' I servizi scrivono negli stessi archivi: ne gira uno alla volta, gli altri aspettano in fila e partono da soli.
+' Ogni servizio ha una cartella in %LOCALAPPDATA%\LTT_SERVIZI: servizio.txt (che cosa fare), stato.txt e attivita.txt (li scrive chi
+' lavora), comando.txt (SOSPENDI, RIPRENDI, FERMA: lo scrive il gestore), fine.txt (il risultato). Alla fine la cartella si toglie.
+' La finestra AAA_ATT_Frm01_ATTIVITA_TMP mostra l'elenco dei servizi e le attività di ognuno fino a CONCLUSO.
+#If VBA7 Then
+Private Declare PtrSafe Function SetWindowText Lib "user32" Alias "SetWindowTextA" (ByVal h As LongPtr, ByVal s As String) As Long
+Private Declare PtrSafe Sub Sleep Lib "kernel32" (ByVal ms As Long)
+Private Declare PtrSafe Function GetCurrentProcessId Lib "kernel32" () As Long
+#Else
+Private Declare Function SetWindowText Lib "user32" Alias "SetWindowTextA" (ByVal h As Long, ByVal s As String) As Long
+Private Declare Sub Sleep Lib "kernel32" (ByVal ms As Long)
+Private Declare Function GetCurrentProcessId Lib "kernel32" () As Long
+#End If
+Private Const GEST As String = "AAGESTFrm01_N01_GESTIONI"
+Private Const FIN As String = "AAA_ATT_Frm01_ATTIVITA_TMP"
+Private Const LAV As String = "AAA_ATT_Frm02_LAVORO"
+Private Const MASSIMO As Long = 60
+Private Type Servizio
+    Nome As String: Codice As String: Cart As String: Stato As String: Perc As Double: Det As String
+    Inizio As Date: Fine As Date: Esito As String: Righe As String: Ferma As Date: Vista As Date
+End Type
+Private mL(1 To MASSIMO) As Servizio, mNum As Long, mCor As Long, mScelto As Long, mTitolo As String
+' lato di chi lavora
+Private mSfondo As Boolean, mDir As String, mRisposta As String, mFermo As Boolean, mAvvisi As String, mChiave As String, mPerc As Double, mDet As String, mScritto As Double
+
+' ---------------------------------------------------------------- FILE
+Private Function Base() As String
+    Base = Environ$("LOCALAPPDATA") & "\LTT_SERVIZI"
+    If Len(Dir$(Base, vbDirectory)) = 0 Then MkDir Base
+End Function
+
+Private Function Leggi(ByVal p As String) As String
+    Dim n As Integer
+    On Error Resume Next
+    If Len(Dir$(p)) = 0 Then Exit Function
+    n = FreeFile: Open p For Binary Access Read Shared As #n
+    Leggi = Space$(LOF(n)): Get #n, , Leggi: Close #n
+End Function
+
+Private Sub ScriviFile(ByVal p As String, ByVal s As String, Optional ByVal bAggiungi As Boolean = False)
+    Dim n As Integer
+    On Error Resume Next
+    n = FreeFile
+    If bAggiungi Then Open p For Append Shared As #n Else Open p For Output Shared As #n
+    Print #n, s: Close #n
+End Sub
+
+Private Sub TogliCartella(ByVal d As String)
+    On Error Resume Next
+    If InStr(d, "\LTT_SERVIZI\") = 0 Then Exit Sub
+    Kill d & "\*.*": RmDir d
+End Sub
+
+' ---------------------------------------------------------------- PULSANTI DEL GESTORE
+Private Function InMoto(ByVal i As Long) As Boolean
+    InMoto = (mL(i).Stato = "IN CORSO" Or mL(i).Stato = "SOSPESO" Or mL(i).Stato = "SI FERMA")
+End Function
+
+Private Function Attivo(ByVal i As Long) As Boolean
+    Attivo = InMoto(i) Or mL(i).Stato = "IN ATTESA"
+End Function
+
+Public Function ATT_Attiva() As Boolean
+    ATT_Attiva = (mCor > 0) Or mSfondo
+End Function
+
+Private Function Nuovo(ByVal sNome As String) As Long
+    Dim i As Long, k As Long
+    If mNum = MASSIMO Then                      ' si toglie il più vecchio già concluso
+        For i = 1 To mNum: If Not Attivo(i) Then Exit For
+        Next
+        If i > mNum Then Exit Function
+        For k = i To mNum - 1: mL(k) = mL(k + 1): Next
+        mNum = mNum - 1
+    End If
+    mNum = mNum + 1: Nuovo = mNum
+    With mL(mNum)
+        .Nome = sNome: .Codice = "": .Cart = "": .Stato = "IN CORSO": .Perc = 0: .Det = "": .Inizio = Now(): .Fine = 0: .Esito = "": .Righe = "": .Ferma = 0: .Vista = Now()
+    End With
+End Function
+
+' Pulsante premuto: una riga nell'elenco dei servizi e la finestra a video
+Public Function ATT_Inizio(ByVal sPulsante As String) As Long
+    Dim i As Long, k As Long
+    On Error Resume Next
+    If sPulsante Like "Stop*" Then
+        For i = 1 To mNum: If InMoto(i) Then k = i: Exit For
+        Next
+        If k > 0 Then mScelto = k: ATT_Apri: ATT_Ferma k: Exit Function
+    End If
+    mCor = Nuovo(sPulsante): mScelto = mCor: ATT_Inizio = mCor
+    AggiungiRiga mCor, "Inizio: " & sPulsante
+    If sPulsante Like "Stop*" Then mL(mCor).Esito = "Nessun servizio da fermare."
+    ATT_Apri
+End Function
+
+Private Sub AggiungiRiga(ByVal i As Long, ByVal s As String)
+    If i > 0 Then mL(i).Righe = mL(i).Righe & Format$(Now(), "hh:nn:ss") & "|" & Replace(Replace(s, vbCr, " "), vbLf, " ") & vbCrLf
+End Sub
+
+' Fine del pulsante. Se il servizio è passato in sottofondo la riga resta aperta e la chiude ATT_Orologio
+Public Sub ATT_Fine(ByVal n As Long)
+    On Error Resume Next
+    CurrentDb.Execute "UPDATE GEST_Tb01_N01_PARAM_OGGETTI_TMP SET TIPOGGETTO='oggetto Cancellato'"
+    If n > 0 And n = mCor Then
+        If mL(n).Cart = "" Then Concludi n, mL(n).Esito
+    End If
+    mCor = 0
+    ATT_Mostra
+End Sub
+
+Private Sub Concludi(ByVal i As Long, ByVal sEsito As String)
+    With mL(i)
+        .Esito = sEsito: .Fine = Now(): .Det = ""
+        If InStr(sEsito, "Stop Proc.") > 0 Then
+            .Stato = "CONCLUSO: fermato"
+        ElseIf Left$(sEsito, 9) = "ANNULLATO" Then
+            .Stato = "CONCLUSO: annullato"
+        ElseIf InStr(sEsito, "NON RIUSCIT") > 0 Or InStr(sEsito, "NON FINIT") > 0 Or InStr(sEsito, "ERRORE") > 0 Then
+            .Stato = "CONCLUSO CON ERRORE"
+        Else
+            .Stato = "CONCLUSO": .Perc = 100
+        End If
+        AggiungiRiga i, .Stato
+    End With
+End Sub
+
+' Un'attività. Se cambia solo un numero o una data (anno 1950, 1951...) la riga resta quella e si aggiorna il dettaglio
+Public Sub ATT_Passo(ByVal s As String, Optional ByVal perc As Double = -1)
+    Dim k As String, i As Long
+    On Error Resume Next
+    If s <> "inizio" And s <> "finito" Then
+        k = s: i = InStr(k, "("): If i > 1 Then k = Left$(k, i - 1)
+        For i = 0 To 9: k = Replace(k, CStr(i), ""): Next
+        If mSfondo Then
+            If k <> mChiave Then mChiave = k: ScriviFile mDir & "\attivita.txt", Format$(Now(), "hh:nn:ss") & "|" & UCase$(Left$(s, 1)) & Mid$(s, 2), True: mScritto = 0
+        ElseIf mCor > 0 Then
+            AggiungiRiga mCor, UCase$(Left$(s, 1)) & Mid$(s, 2)
+        End If
+        mDet = s
+    End If
+    If perc >= 0 Then mPerc = perc
+    If mSfondo Then ScriviStato "IN CORSO": Comandi
+End Sub
+
+' Nome più preciso nell'elenco, per esempio Costr.Codici TERNO ARCHIVI
+Public Sub ATT_Nome(ByVal s As String)
+    If mCor > 0 Then mL(mCor).Nome = s
+End Sub
+
+Public Sub ATT_Esito(ByVal s As String)
+    If mCor > 0 Then mL(mCor).Esito = s
+End Sub
+
+' ---------------------------------------------------------------- PARTENZA
+' Mette in fila il servizio del pulsante premuto. sPar = file Excel o risposta già data
+Public Sub ATT_Sfondo(ByVal sServizio As String, Optional ByVal sPar As String = "")
+    Dim d As String, i As Long, db As DAO.Database, t As Variant, c As String
+    On Error GoTo ERR_
+    If mCor = 0 Then mCor = Nuovo(sServizio): mScelto = mCor: AggiungiRiga mCor, "Inizio: " & sServizio
+    For i = 1 To mNum
+        If i <> mCor And Attivo(i) And mL(i).Codice = sServizio Then mL(mCor).Esito = "ANNULLATO: " & mL(i).Nome & " è già nell'elenco, " & LCase$(mL(i).Stato) & ".": Exit Sub
+    Next
+    d = Base() & "\" & Format$(Now(), "yyyymmdd_hhnnss") & "_" & mCor: MkDir d
+    AggiungiRiga mCor, "Preparo la copia di lavoro del gestore"
+    DBEngine.Idle dbRefreshCache
+    CreateObject("Scripting.FileSystemObject").CopyFile CurrentDb.Name, d & "\copia.mdb"
+    ' i parametri si fissano adesso: cambiare le date dopo non tocca il servizio in fila
+    Set db = DBEngine.OpenDatabase(d & "\copia.mdb")
+    On Error Resume Next: db.Properties("Auto Compact") = 0: On Error GoTo ERR_
+    For Each t In Array("UTIL_Tb10_PARAM_LOTTO_TMP", "GEST_Tb01_N01_PARAM_OGGETTI_TMP")
+        c = db.TableDefs(t).Connect
+        If Len(c) > 0 Then db.TableDefs.Delete t: db.Execute "SELECT * INTO [" & t & "] FROM [" & t & "] IN '" & Mid$(c, 11) & "'", dbFailOnError
+    Next
+    db.Close: Set db = Nothing
+    ScriviFile d & "\servizio.txt", sServizio & vbLf & sPar & vbLf & mL(mCor).Nome & vbLf
+    mL(mCor).Codice = sServizio: mL(mCor).Cart = d: mL(mCor).Stato = "IN ATTESA"
+    Parti
+    Exit Sub
+ERR_:
+    mL(mCor).Esito = "ERRORE: il servizio non parte. " & Err.Description
+    On Error Resume Next
+    db.Close: TogliCartella d
+End Sub
+
+' Avvia il primo in fila, se non ne gira già uno
+Private Sub Parti()
+    Dim i As Long, q As String, d As String
+    On Error Resume Next
+    For i = 1 To mNum: If mL(i).Cart <> "" And InMoto(i) Then Exit Sub
+    Next
+    For i = 1 To mNum: If mL(i).Stato = "IN ATTESA" Then Exit For
+    Next
+    If i > mNum Then Exit Sub
+    d = mL(i).Cart: q = """"
+    ScriviFile d & "\lavoro.vbs", "On Error Resume Next" & vbCrLf & "Dim a, r, f, t: Set f = CreateObject(""Scripting.FileSystemObject"")" & vbCrLf & _
+        "Set a = CreateObject(""Access.Application""): a.AutomationSecurity = 1" & vbCrLf & "a.OpenCurrentDatabase " & q & d & "\copia.mdb" & q & vbCrLf & _
+        "r = a.Run(""ATT_Lavora"", " & q & d & q & ")" & vbCrLf & "If Err.Number <> 0 Then r = ""ERRORE: servizio interrotto. "" & Err.Description" & vbCrLf & _
+        "a.Quit 2: Set a = Nothing" & vbCrLf & "Set t = f.CreateTextFile(" & q & d & "\fine.tmp" & q & ", True): t.Write r: t.Close" & vbCrLf & _
+        "f.MoveFile " & q & d & "\fine.tmp" & q & ", " & q & d & "\fine.txt" & q
+    mL(i).Stato = "IN CORSO": mL(i).Inizio = Now(): mL(i).Vista = Now()
+    AggiungiRiga i, "Avvio in sottofondo"
+    Shell "wscript.exe //B " & q & d & "\lavoro.vbs" & q, vbHide
+End Sub
+
+' ---------------------------------------------------------------- SOSPENDI, RIPRENDI, FERMA
+' Riga scritta fra le attività di chi lavora, per restare in ordine di ora
+Private Sub Nota(ByVal i As Long, ByVal s As String)
+    ScriviFile mL(i).Cart & "\attivita.txt", Format$(Now(), "hh:nn:ss") & "|" & s, True
+End Sub
+
+Public Sub ATT_Sospendi(ByVal i As Long)
+    If i < 1 Or i > mNum Then Exit Sub
+    If mL(i).Cart = "" Then Exit Sub
+    If mL(i).Stato = "IN CORSO" Then
+        ScriviFile mL(i).Cart & "\comando.txt", "SOSPENDI": mL(i).Stato = "SOSPESO": Nota i, "Sospeso"
+    ElseIf mL(i).Stato = "SOSPESO" Then
+        ScriviFile mL(i).Cart & "\comando.txt", "RIPRENDI": mL(i).Stato = "IN CORSO": mL(i).Vista = Now(): Nota i, "Ripreso"
+    End If
+    ATT_Mostra
+End Sub
+
+Public Sub ATT_Ferma(ByVal i As Long)
+    Dim p As String
+    If i < 1 Or i > mNum Then Exit Sub
+    If mL(i).Stato = "IN ATTESA" Then
+        TogliCartella mL(i).Cart: Concludi i, "ANNULLATO: tolto dalla fila, non era partito."
+    ElseIf mL(i).Cart <> "" And InMoto(i) Then
+        If mL(i).Stato <> "SI FERMA" Then
+            ScriviFile mL(i).Cart & "\comando.txt", "FERMA": mL(i).Stato = "SI FERMA": mL(i).Ferma = Now(): Nota i, "Richiesta di fermarsi"
+        ElseIf DateDiff("s", mL(i).Ferma, Now()) > 10 Then
+            If VBA.MsgBox(mL(i).Nome & " non si è ancora fermato." & vbCrLf & "Lo chiudo a forza? L'operazione a metà viene annullata.", vbQuestion + vbYesNo, "SERVIZI") = vbYes Then
+                p = Val(Leggi(mL(i).Cart & "\pid.txt")): If Val(p) > 0 Then Shell "taskkill.exe /F /PID " & p, vbHide: Nota i, "Chiuso a forza"
+            End If
+        End If
+    End If
+    ATT_Mostra
+End Sub
+
+' ---------------------------------------------------------------- OGNI SECONDO, DALLA FINESTRA
+Public Sub ATT_Orologio()
+    Dim i As Long, s As String, v() As String, n As Long, t As String, bFinito As Boolean
+    On Error Resume Next
+    If mSfondo Then Exit Sub
+    For i = 1 To mNum
+        If mL(i).Cart <> "" And InMoto(i) Then
+            s = Leggi(mL(i).Cart & "\stato.txt")
+            If Len(s) > 2 Then
+                v = Split(Replace(s, vbCrLf, ""), "|")
+                If mL(i).Det <> v(1) Then mL(i).Vista = Now()
+                mL(i).Perc = Val(v(0)): mL(i).Det = v(1)
+            End If
+            If Len(Dir$(mL(i).Cart & "\fine.txt")) > 0 Then
+                Raccogli i, Leggi(mL(i).Cart & "\fine.txt"): bFinito = True
+            ElseIf DateDiff("s", mL(i).Vista, Now()) > 20 Then
+                mL(i).Vista = Now()
+                If Not Vivo(mL(i).Cart) Then If Len(Dir$(mL(i).Cart & "\fine.txt")) = 0 Then Raccogli i, "ERRORE: servizio interrotto prima della fine. Premi di nuovo il pulsante.": bFinito = True
+            End If
+        End If
+    Next
+    If bFinito Then Parti
+    ATT_Mostra
+End Sub
+
+Private Function Vivo(ByVal d As String) As Boolean
+    On Error Resume Next
+    Vivo = True
+    Vivo = GetObject("winmgmts:").ExecQuery("SELECT ProcessId FROM Win32_Process WHERE Name='wscript.exe' AND CommandLine LIKE '%" & Mid$(d, InStrRev(d, "\") + 1) & "\\lavoro.vbs%'").Count > 0
+End Function
+
+' Servizio finito: porta nel gestore le tabelle di risultato, rinfresca quello che è a video, toglie la cartella
+Private Sub Raccogli(ByVal i As Long, ByVal sEsito As String)
+    Dim t As Variant, c As String, db As DAO.Database, r As DAO.Recordset, sTab As String
+    On Error Resume Next
+    mL(i).Righe = mL(i).Righe & Leggi(mL(i).Cart & "\attivita.txt")
+    c = mL(i).Cart & "\copia.mdb"
+    Select Case mL(i).Codice
+    Case "UFF_VERIFICA", "UFF_CORREGGI": sTab = "UFF_TbRIEPILOGO,UFF_TbDIFFERENZE,UFF_TbCONCORSI"
+    Case "UFF_CARICA", "UFF_RICALCOLA": sTab = "UFF_TbRIEPILOGO,UFF_TbDIFFERENZE,UFF_TbCONCORSI,UFF_TbNUOVE"
+    Case "UFF_NUOVE", "UFF_EXCEL": sTab = "UFF_TbNUOVE"
+    Case "UFF_CONCORSI": sTab = "UFF_TbCONCORSI"
+    End Select
+    If mL(i).Codice Like "UFF_*" Then
+        Set db = DBEngine.OpenDatabase(c, False, True)
+        If Not db Is Nothing Then
+            Set r = db.OpenRecordset("SELECT ULT_SCARICO, ULT_MESSAGGIO FROM UFF_TbPARAM", dbOpenSnapshot)
+            Application.Run "Uff_Risultato", r!ULT_SCARICO, r!ULT_MESSAGGIO
+            r.Close: db.Close
+            For Each t In Split(sTab, ",")
+                CurrentDb.Execute "DELETE FROM " & t
+                Err.Clear: CurrentDb.Execute "INSERT INTO " & t & " SELECT * FROM " & t & " IN '" & c & "'", dbFailOnError
+                If Err.Number <> 0 Then sEsito = sEsito & vbCrLf & "ERRORE: non riesco a mostrare " & t & ". " & Err.Description
+            Next
+        End If
+        Application.Run "Uff_Rinfresca"
+    Else
+        Application.Run "PAR_Aggiorna"
+    End If
+    Concludi i, sEsito
+    TogliCartella mL(i).Cart
+End Sub
+
+' ---------------------------------------------------------------- FINESTRA
+' Anche dal doppio clic sul titolo azzurro del gestore
+Public Function ATT_Apri()
+    On Error Resume Next
+    If mSfondo Then Exit Function
+    If Not CurrentProject.AllForms(FIN).IsLoaded Then DoCmd.OpenForm FIN
+    Forms(FIN).Visible = True
+    ATT_Mostra
+End Function
+
+' All'apertura del gestore: ritrova i servizi lasciati in sottofondo
+Public Sub ATT_Ripresa()
+    Dim d As String, v() As String, i As Long, elenco As String, x As Variant
+    On Error Resume Next
+    If mNum > 0 Or mSfondo Then Exit Sub
+    d = Dir$(Base() & "\*", vbDirectory)
+    Do While Len(d) > 0: If Left$(d, 1) <> "." Then elenco = elenco & "|" & d
+        d = Dir$: Loop
+    For Each x In Split(Mid$(elenco, 2), "|")
+        d = Base() & "\" & x: v = Split(Replace(Leggi(d & "\servizio.txt"), vbCr, ""), vbLf)
+        If Len(Dir$(d & "\lavoro.vbs")) = 0 Then
+            TogliCartella d                     ' era in fila e non è mai partito
+        ElseIf UBound(v) >= 2 Then
+            i = Nuovo(v(2)): mL(i).Codice = v(0): mL(i).Cart = d: mL(i).Inizio = FileDateTime(d & "\lavoro.vbs"): mL(i).Vista = 0: mScelto = i
+            If InStr(Leggi(d & "\comando.txt"), "SOSPENDI") > 0 Then mL(i).Stato = "SOSPESO"
+            If InStr(Leggi(d & "\comando.txt"), "FERMA") > 0 Then mL(i).Stato = "SI FERMA": mL(i).Ferma = Now()
+        End If
+        v = Split("")
+    Next
+    If mNum > 0 Then ATT_Apri: ATT_Orologio
+End Sub
+
+Public Sub ATT_Scegli(ByVal i As Long)
+    mScelto = i: ATT_Mostra
+End Sub
+
+Public Function ATT_Scelto() As Long
+    ATT_Scelto = mScelto
+End Function
+
+Private Function Durata(ByVal a As Date, ByVal b As Date) As String
+    Durata = Format$(DateDiff("s", a, b) \ 60, "00") & ":" & Format$(DateDiff("s", a, b) Mod 60, "00")
+End Function
+
+' Percentuale: i vecchi controlli di Costr.Codici non la danno
+Private Function Quanto(ByVal i As Long) As String
+    If InMoto(i) And mL(i).Codice Like "UFF_*" Then Quanto = Format$(mL(i).Perc, "0") & " %"
+End Function
+
+Private Sub Metti(c As Control, ByVal s As String)
+    If c.Caption <> s Then c.Caption = s
+End Sub
+
+Public Sub ATT_Mostra()
+    Dim f As Form, i As Long, k As Long, s As String, v() As String, w() As String, a As Long, m As Long, t As String, sR As String
+    On Error Resume Next
+    For i = mNum To 1 Step -1
+        With mL(i)
+            s = s & ";" & i & ";""" & Format$(.Inizio, "hh:nn:ss") & """;""" & .Nome & """;""" & .Stato & """;""" & Quanto(i) & """;""" & IIf(.Stato = "IN ATTESA", "", Durata(.Inizio, IIf(.Fine = 0, Now(), .Fine))) & """"
+        End With
+        If InMoto(i) Then a = i
+        If mL(i).Stato = "IN ATTESA" Then m = m + 1
+    Next
+    ' barra del titolo di Access: il servizio attivo, o l'ultimo finito
+    If a > 0 Then
+        t = "LTT - " & mL(a).Stato & ": " & mL(a).Nome & "  " & Quanto(a) & IIf(m > 0, "  (" & m & " in attesa)", "")
+    ElseIf mNum > 0 Then
+        t = "LTT - ultimo servizio: " & mL(mNum).Nome & ", " & mL(mNum).Stato & IIf(mL(mNum).Fine > 0, " alle " & Format$(mL(mNum).Fine, "hh:nn"), "")
+    End If
+    If t <> "" Then SetWindowText Application.hWndAccessApp, t: mTitolo = t
+    If a > 0 Then Application.Run "Uff_Mostra", mL(a).Perc, mL(a).Nome & ": " & mL(a).Det, mL(a).Inizio
+    If a = 0 And mNum > 0 Then Application.Run "Uff_Mostra", IIf(mL(mNum).Stato = "CONCLUSO", 100, 0), mL(mNum).Nome & ": " & mL(mNum).Stato, mL(mNum).Inizio
+    If Not CurrentProject.AllForms(FIN).IsLoaded Then Exit Sub
+    Set f = Forms(FIN): If mScelto < 1 Or mScelto > mNum Then mScelto = mNum
+    s = Mid$(s, 2): If f!LST_SERVIZI.RowSource <> s Then f!LST_SERVIZI.RowSource = s
+    If Nz(f!LST_SERVIZI, 0) <> mScelto Then f!LST_SERVIZI = mScelto
+    If mScelto = 0 Then Exit Sub
+    With mL(mScelto)
+        sR = .Righe: If .Cart <> "" And .Fine = 0 Then sR = sR & Leggi(.Cart & "\attivita.txt")
+        v = Split(sR, vbCrLf): s = ""
+        For i = 0 To UBound(v)
+            If Len(v(i)) > 9 Then k = k + 1: s = s & ";" & k & ";""" & Left$(v(i), 8) & """;""" & Replace(Mid$(v(i), 10), """", "'") & """"
+        Next
+        s = Mid$(s, 2): If f!LST_ATTIVITA.RowSource <> s Then f!LST_ATTIVITA.RowSource = s: f!LST_ATTIVITA = k
+        Metti f!LBL_TITOLO, .Nome
+        Metti f!LBL_STATO, .Stato & "   " & Quanto(mScelto)
+        f!BOX_STATO.BackColor = IIf(.Stato = "CONCLUSO", RGB(0, 128, 0), IIf(.Stato Like "*ERRORE", vbRed, IIf(.Stato = "IN CORSO", RGB(200, 100, 0), RGB(90, 90, 90))))
+        Metti f!LBL_TEMPO, "Inizio " & Format$(.Inizio, "hh:nn:ss") & IIf(.Fine > 0, "   fine " & Format$(.Fine, "hh:nn:ss"), "") & "   durata " & Durata(.Inizio, IIf(.Fine = 0, Now(), .Fine))
+        Metti f!LBL_DETTAGLIO, Left$(.Det & " ", 100)
+        If Nz(f!TXT_ESITO, "") <> .Esito Then f!TXT_ESITO = .Esito
+        Metti f!CMD_SOSPENDI, IIf(.Stato = "SOSPESO", "Riprendi", "Sospendi")
+    End With
+End Sub
+
+' ---------------------------------------------------------------- LATO DI CHI LAVORA (Access nascosto, sulla copia)
+Public Function ATT_Lavora(ByVal d As String) As String
+    Dim v() As String, s As String
+    On Error GoTo ERR_
+    mSfondo = True: mDir = d
+    ScriviFile d & "\pid.txt", CStr(GetCurrentProcessId())
+    v = Split(Replace(Leggi(d & "\servizio.txt"), vbCr, ""), vbLf): mRisposta = v(1)
+    DoCmd.SetWarnings False
+    DoCmd.OpenForm LAV                          ' deve essere la prima: i vecchi calcoli scrivono nel titolo della maschera 0
+    If Left$(v(0), 4) = "UFF_" Then
+        s = Application.Run("Uff_Esegui", v(0), v(1))
+    Else
+        Application.Run "LOTTO_Chiama_LeRoutine_pSub", v(0), "ARCHIVI LOTTO"
+        If mFermo Then
+            s = "Fermato con Stop Proc.: l'archivio non è stato aggiornato."
+        Else
+            s = IIf(mRisposta = "SI", "Controllo finito, archivio aggiornato.", "Controllo finito. L'archivio non è stato aggiornato, come hai chiesto.")
+        End If
+        s = s & mAvvisi
+    End If
+    ATT_Lavora = s
+    Exit Function
+ERR_:
+    ATT_Lavora = "ERRORE: " & Err.Description
+End Function
+
+Private Sub ScriviStato(ByVal s As String)
+    If Abs(Timer - mScritto) < 0.4 And s = "IN CORSO" Then Exit Sub
+    mScritto = Timer: ScriviFile mDir & "\stato.txt", Replace(Format$(mPerc, "0"), ",", ".") & "|" & Replace(mDet, "|", " ") & "|" & s
+End Sub
+
+' Ordini del gestore. Sospeso = si aspetta qui dentro, tutto il resto sta fermo
+Private Sub Comandi()
+    Dim c As String
+    c = Leggi(mDir & "\comando.txt")
+    Do While InStr(c, "SOSPENDI") > 0: Sleep 300: c = Leggi(mDir & "\comando.txt"): Loop
+    If InStr(c, "FERMA") > 0 And Not mFermo Then mFermo = True: gsxStop_procedura = "Stop Procedura"
+End Sub
+
+' Dal timer della maschera nascosta: i vecchi calcoli scrivono l'avanzamento nel suo titolo
+Public Sub ATT_Battito(ByVal sTitolo As String)
+    On Error Resume Next
+    If Not mSfondo Then Exit Sub
+    If Len(Trim$(sTitolo)) > 0 Then mDet = Trim$(sTitolo)
+    ScriviStato "IN CORSO": Comandi
+End Sub
+
+' ---------------------------------------------------------------- MESSAGGI
+' Prende il posto di MsgBox in tutto il gestore: a video non cambia niente; in sottofondo, dove nessuno potrebbe premere OK,
+' il messaggio diventa una riga delle attività e alla domanda sull'archivio risponde quello che l'utente ha scelto prima
+Public Function MsgBox(ByVal Prompt As Variant, Optional ByVal Buttons As Variant, Optional ByVal Title As Variant) As VbMsgBoxResult
+    Dim s As String
+    If IsMissing(Buttons) Then Buttons = vbOKOnly
+    If Not mSfondo Then
+        If IsMissing(Title) Then MsgBox = VBA.MsgBox(Prompt, Buttons) Else MsgBox = VBA.MsgBox(Prompt, Buttons, Title)
+        Exit Function
+    End If
+    s = Replace(Replace(Nz(Prompt, ""), vbCr, " "), vbLf, " ")
+    If (Buttons And 7) = vbYesNo Or (Buttons And 7) = vbYesNoCancel Then
+        MsgBox = IIf(mRisposta = "SI", vbYes, vbNo)
+        If mRisposta = "SI" Then ScriviFile mDir & "\attivita.txt", Format$(Now(), "hh:nn:ss") & "|Aggiorno l'archivio, come hai chiesto", True
+    Else
+        MsgBox = vbOK
+        ScriviFile mDir & "\attivita.txt", Format$(Now(), "hh:nn:ss") & "|" & s, True
+        If Not (s Like "Stop alla*" Or s Like "Basi ricalcolate*" Or s Like "*non effettuato*") Then mAvvisi = mAvvisi & vbCrLf & IIf(s Like "*ERRORE*", "", "AVVISO: ") & s
+    End If
+End Function

@@ -1,0 +1,1167 @@
+Option Compare Database
+Option Explicit
+' =====================================================================
+'  UFF_Mdl01_CONTROLLO_UFFICIALE
+'  Confronta l'archivio delle estrazioni con quello ufficiale del Lotto, lo corregge, carica le nuove
+'  estrazioni e riallinea codici e archivi di ambi, terni e quaterne.
+'  Le funzioni Uff_... non fanno domande: restituiscono un messaggio. Le domande le fa solo Uff_Comando.
+' =====================================================================
+Public Const UFF_TIT As String = "CONTROLLO UFFICIALE"
+Private Const RUOTE As String = "BAFIMINAPARMTOVEGECARN"
+Private Const G0 As Long = 14000          ' giorno 0 delle tabelle in memoria (30/04/1938)
+Private Const GMAX As Long = 50000        ' fino al 2075
+Private Const FERMATO As Long = vbObjectError + 77
+
+Private uS() As Double, uO() As Double, uN() As Integer      ' ufficiale: ordinati, in ordine di estrazione, numero nell'anno
+Private vS() As Double, vO() As Double, vSO() As Double      ' archivio: TbDATI_ORDINATI, TbDATI, TbDATI riordinato
+Private vN() As Integer, vDop() As Integer                    ' archivio: numero nell'anno, righe doppie
+Private uPrimo As Long, uUltimo As Long, aPrimo As Long, aUltimo As Long
+Private mDb As DAO.Database
+Private mInizio As Date, mPasso As String, mOccupato As Boolean, mMuto As Boolean
+
+' ---------------------------------------------------------------- PULSANTI
+' Vero mentre un lavoro e' in corso: l'help non cambia pagina
+Public Function Uff_Occupato() As Boolean
+    Uff_Occupato = mOccupato
+End Function
+
+Public Sub Uff_Comando(ByVal comando As String)
+    Dim s As String, f As String, p As DAO.Recordset
+    On Error GoTo ERR_
+    If mOccupato Then Exit Sub
+    If comando = "UFF_AIUTO" Then ATT_Passo "apro la linguetta AIUTO": VaiPagina 4: LiberaPulsante: Exit Sub
+    SalvaMaschera
+    Select Case comando
+    Case "UFF_CORREGGI"
+        If MsgBox("Correggo le estrazioni dal " & Param("DAL") & " al " & Param("AL") & " con i numeri ufficiali e rifaccio i codici e gli archivi." & vbCrLf & _
+            "Prima salvo una copia degli archivi." & vbCrLf & vbCrLf & "Vado avanti?", vbQuestion + vbYesNo, UFF_TIT) <> vbYes Then ATT_Esito "ANNULLATO: non è cambiato niente.": GoTo FINE_
+    Case "UFF_CARICA"
+        If DCount("*", "UFF_TbNUOVE", "CARICARE=True") = 0 Then MsgBox "Non c'è nessuna estrazione da caricare." & vbCrLf & "Prima usa Nuove da Ufficiale oppure Nuove da Excel.", vbInformation, UFF_TIT: ATT_Esito "ANNULLATO: non c'è niente da caricare.": GoTo FINE_
+        If MsgBox("Carico " & DCount("*", "UFF_TbNUOVE", "CARICARE=True") & " righe (una per ruota) e aggiorno codici e archivi." & vbCrLf & vbCrLf & "Vado avanti?", vbQuestion + vbYesNo, UFF_TIT) <> vbYes Then ATT_Esito "ANNULLATO: non è cambiato niente.": GoTo FINE_
+    Case "UFF_RICALCOLA"
+        If MsgBox("Rifaccio gli archivi NON ESTRATTI da queste date:" & vbCrLf & "ambi dal " & Param("AMB_NE_DAL") & vbCrLf & "terni dal " & Param("TERN_NE_DAL") & vbCrLf & _
+            "quaterne dal " & Param("QUAT_NE_DAL") & vbCrLf & vbCrLf & "Vado avanti?", vbQuestion + vbYesNo, UFF_TIT) <> vbYes Then ATT_Esito "ANNULLATO: non è cambiato niente.": GoTo FINE_
+    Case "UFF_EXCEL"
+        f = ScegliExcel(): If Len(f) = 0 Then ATT_Esito "ANNULLATO: nessun file scelto.": GoTo FINE_
+    End Select
+    ATT_Sfondo comando, f            ' parte in un secondo Access: il gestore resta libero
+FINE_:
+    LiberaPulsante
+    Exit Sub
+ERR_:
+    MsgBox Err.Description, vbExclamation, UFF_TIT
+    ATT_Esito "ERRORE: " & Err.Description
+    Resume FINE_
+End Sub
+
+' Il servizio vero e proprio, senza domande. Lo chiama ATT_Lavora in sottofondo
+Public Function Uff_Esegui(ByVal comando As String, ByVal f As String) As String
+    Select Case comando
+    Case "UFF_SCARICA": Uff_Esegui = Uff_Scarica()
+    Case "UFF_VERIFICA": Uff_Esegui = Uff_Verifica()
+    Case "UFF_CORREGGI": Uff_Esegui = Uff_Correggi()
+    Case "UFF_NUOVE": Uff_Esegui = Uff_NuoveDaUfficiale()
+    Case "UFF_EXCEL": Uff_Esegui = Uff_NuoveDaExcel(f)
+    Case "UFF_CARICA": Uff_Esegui = Uff_Carica()
+    Case "UFF_RICALCOLA": Uff_Esegui = Uff_Ricalcola()
+    Case "UFF_CONCORSI": Uff_Esegui = Uff_Concorsi()
+    Case Else: Uff_Esegui = "ERRORE: comando non previsto " & comando
+    End Select
+End Function
+
+' Dal gestore, a servizio finito: data dello scarico e messaggio arrivano dalla copia di lavoro
+Public Sub Uff_Risultato(ByVal vScarico As Variant, ByVal vMessaggio As Variant)
+    SalvaMaschera
+    Scrivi "ULT_SCARICO", vScarico: Scrivi "ULT_MESSAGGIO", vMessaggio
+End Sub
+
+Public Sub Uff_Rinfresca()
+    RinfrescaMaschera
+End Sub
+
+' Barra e scritte della pagina CONTROLLO, mosse dal servizio in sottofondo
+Public Sub Uff_Mostra(ByVal perc As Double, ByVal testo As String, ByVal inizio As Date)
+    Dim f As Object
+    On Error Resume Next
+    Set f = Pannello(): If f Is Nothing Then Exit Sub
+    f!LBL_STATO.Caption = testo
+    f!LBL_TEMPO.Caption = "Iniziato alle " & Format(inizio, "hh:nn:ss") & "   " & Format(perc, "0") & " %"
+    f!BOX_BARRA.Width = 60 + (f!BOX_FONDO.Width - 60) * perc / 100
+End Sub
+
+' ---------------------------------------------------------------- 1. SCARICO
+' Scarico, .csv collegato e proprietario 08_UFF_DATI: li fa il modulo P08_UFF_TB00_Mdl_01_SCARICO, lo stesso di 08_UFF_GE.
+Public Function Uff_Scarica(Optional ByVal daInternet As Boolean = True) As String
+    On Error GoTo ERR_
+    Avvio "Scarico l'archivio ufficiale"
+    If daInternet Then UffScaricaFile Cartella()
+    Uff_Scarica = UffAggiorna(Cartella())
+    Scrivi "ULT_SCARICO", Now()
+    Chiusura Uff_Scarica
+    Exit Function
+ERR_:
+    Uff_Scarica = "SCARICO NON RIUSCITO: " & Err.Description & ". Resta valido il file già presente."
+    Chiusura Uff_Scarica
+End Function
+
+' Legge l'ufficiale dalla tabella collegata TbUFF_ARCHIVIO (UFF\UFFICIALE.csv)
+Private Sub LeggiUfficiale()
+    Dim i As Long, g As Long, r As Long, k As Long, n(1 To 5) As Integer, rs As DAO.Recordset, x As Variant
+    ReDim uS(0 To GMAX, 0 To 10): ReDim uO(0 To GMAX, 0 To 10): ReDim uN(0 To GMAX)
+    uPrimo = GMAX: uUltimo = 0
+    Set rs = CurrentDb.OpenRecordset("SELECT ESTRAZIONE,RUOTA,N1,N2,N3,N4,N5,NRO_ANNO FROM TbUFF_ARCHIVIO", dbOpenForwardOnly)
+    Do Until rs.EOF
+        x = rs.GetRows(5000)
+        For i = 0 To UBound(x, 2)
+            r = PosRuota(x(1, i)): g = CLng(x(0, i)) - G0
+            For k = 1 To 5: n(k) = x(k + 1, i): Next
+            If r >= 0 And g >= 0 And g <= GMAX Then
+                uO(g, r) = Impacca(n): Ordina n: uS(g, r) = Impacca(n): uN(g) = x(7, i)
+                If g < uPrimo Then uPrimo = g
+                If g > uUltimo Then uUltimo = g
+            End If
+        Next
+    Loop
+    rs.Close
+    If uUltimo = 0 Then Err.Raise vbObjectError + 2, , "l'archivio ufficiale è vuoto: premi Scarica Ufficiale"
+End Sub
+
+' ---------------------------------------------------------------- 2. VERIFICA
+' Non cambia niente: scrive le differenze in UFF_TbDIFFERENZE e il riepilogo per anno in UFF_TbRIEPILOGO
+Public Function Uff_Verifica() As String
+    Dim d As Long, a As Long, g As Long, r As Long, y As Integer, y1 As Integer, y2 As Integer, rs As DAO.Recordset, t As Long, i As Integer, w As DAO.Workspace
+    Dim n() As Long, tot(0 To 12) As Long, tipo As String, qUff As Boolean, qArc As Boolean, inTrans As Boolean
+    On Error GoTo ERR_
+    Avvio "Verifica dell'archivio con l'ufficiale"
+    d = CLng(CDate(Param("DAL"))) - G0: a = CLng(CDate(Param("AL"))) - G0
+    If d < 0 Then d = 0
+    If a > GMAX Then a = GMAX
+    If d > a Then Err.Raise vbObjectError + 3, , "la data iniziale è dopo quella finale"
+    Avanza 5, "leggo l'archivio ufficiale": LeggiUfficiale
+    Avanza 25, "leggo TbDATI e TbDATI_ORDINATI": LeggiArchivio
+    If a > uUltimo And a > aUltimo Then a = IIf(uUltimo > aUltimo, uUltimo, aUltimo)
+    y1 = Year(G0 + d): y2 = Year(G0 + a): ReDim n(y1 To y2, 0 To 12)
+    CurrentDb.Execute "DELETE FROM UFF_TbDIFFERENZE", dbFailOnError
+    CurrentDb.Execute "DELETE FROM UFF_TbRIEPILOGO", dbFailOnError
+    Avanza 40, "confronto data per data e ruota per ruota"
+    Set w = DBEngine.Workspaces(0): w.BeginTrans: inTrans = True
+    Set rs = CurrentDb.OpenRecordset("UFF_TbDIFFERENZE", dbOpenDynaset, dbAppendOnly)
+    For g = d To a
+        y = Year(G0 + g): qUff = False: qArc = False
+        For r = 0 To 10
+            If uS(g, r) > 0 Then qUff = True: n(y, 1) = n(y, 1) + 1
+            If vS(g, r) <> 0 Then qArc = True: n(y, 2) = n(y, 2) + 1
+        Next
+        If qUff Then n(y, 0) = n(y, 0) + 1
+        If qUff Or qArc Then
+            For r = 0 To 10
+                tipo = "": i = 0
+                If uS(g, r) > 0 And vS(g, r) = 0 Then
+                    i = 3: tipo = IIf(qArc, "MANCA LA RUOTA", "MANCA L'ESTRAZIONE")
+                ElseIf uS(g, r) = 0 And vS(g, r) <> 0 Then
+                    i = 5: tipo = IIf(vS(g, r) < 0, "RIGA NON VALIDA", IIf(qUff, "RUOTA IN PIU'", "DATA NON UFFICIALE"))
+                ElseIf uS(g, r) > 0 And uS(g, r) <> vS(g, r) Then
+                    i = 4: tipo = "NUMERI DIVERSI"
+                ElseIf uS(g, r) > 0 And vSO(g, r) <> vS(g, r) Then
+                    i = 4: tipo = "TbDATI DIVERSA DA ORDINATI"
+                ElseIf uS(g, r) > 0 And uO(g, r) <> vO(g, r) Then
+                    i = 6: tipo = "ORDINE DI ESTRAZIONE"
+                ElseIf uS(g, r) > 0 And vDop(g, r) > 1 Then
+                    i = 5: tipo = "RIGA DOPPIA"
+                End If
+                If i > 0 Then n(y, i) = n(y, i) + 1: Differenza rs, tipo, g, r
+                If uS(g, r) > 0 And vS(g, r) > 0 And vN(g, r) <> uN(g) Then n(y, 7) = n(y, 7) + 1
+            Next
+        End If
+        If (g And 2047) = 0 Then Avanza 40 + 20 * (g - d) / (a - d + 1), "confronto l'anno " & y
+    Next
+    rs.Close: w.CommitTrans: inTrans = False
+    ContaCodici "TbAMB_CODICI", 2, d, a, n, 8, 62
+    ContaCodici "TbTERN_CODICI", 3, d, a, n, 9, 75
+    ContaCodici "TbQUAT_CODICI", 4, d, a, n, 10, 88
+    ScriviConcorsi
+    Avanza 96, "scrivo il riepilogo"
+    Set rs = CurrentDb.OpenRecordset("UFF_TbRIEPILOGO", dbOpenDynaset)
+    For y = y1 To y2
+        t = 0
+        For i = 0 To 10: tot(i) = tot(i) + n(y, i): Next
+        For i = 3 To 10: If i <> 7 Then t = t + n(y, i)
+        Next
+        rs.AddNew
+        rs!ANNO = y: rs!ESTRAZIONI = n(y, 0): rs!RUOTE_UFF = n(y, 1): rs!RUOTE_ARCH = n(y, 2): rs!MANCANO = n(y, 3): rs!DIVERSE = n(y, 4): rs!IN_PIU = n(y, 5)
+        rs!ORDINE = n(y, 6): rs!SENZA_NUMERO = n(y, 7): rs!AMBI_KO = n(y, 8): rs!TERNI_KO = n(y, 9): rs!QUAT_KO = n(y, 10): rs!ESITO = IIf(t = 0 And n(y, 7) = 0, "OK", IIf(t = 0, "OK, manca il numero", "DA CORREGGERE"))
+        rs.Update
+    Next
+    rs.Close
+    t = tot(3) + tot(4) + tot(5) + tot(6) + tot(8) + tot(9) + tot(10)
+    Uff_Verifica = "Dal " & Format(G0 + d, "dd/mm/yyyy") & " al " & Format(G0 + a, "dd/mm/yyyy") & ": " & tot(1) & " righe ufficiali, " & tot(2) & " in archivio." & vbCrLf & _
+        "Mancano " & tot(3) & ", numeri diversi " & tot(4) & ", in più " & tot(5) & ", ordine diverso " & tot(6) & "." & vbCrLf & _
+        "Senza numero di estrazione giusto " & tot(7) & "." & vbCrLf & _
+        "Codici da rifare (data e ruota): ambi " & tot(8) & ", terni " & tot(9) & ", quaterne " & tot(10) & "." & vbCrLf & _
+        IIf(t = 0 And tot(7) = 0, "ARCHIVIO UGUALE ALL'UFFICIALE.", "Le differenze sono nella linguetta DIFFERENZE. Per sistemarle: Correggi Archivi.")
+    Chiusura Uff_Verifica
+    Exit Function
+ERR_:
+    Uff_Verifica = "VERIFICA NON FINITA: " & Err.Description
+    If inTrans Then w.Rollback
+    Chiusura Uff_Verifica
+End Function
+
+Private Sub Differenza(rs As DAO.Recordset, ByVal tipo As String, ByVal g As Long, ByVal r As Long)
+    rs.AddNew
+    rs!tipo = tipo: rs!ESTRAZIONE = CDate(G0 + g): rs!RUOTA = Sigla(r): rs!ANNO = Year(G0 + g)
+    If uN(g) > 0 Then rs!NRO_ANNO = uN(g)
+    If vO(g, r) > 0 Then rs!ARCHIVIO = Numeri(vO(g, r), "-") Else If vS(g, r) > 0 Then rs!ARCHIVIO = Numeri(vS(g, r), "-")
+    If uO(g, r) > 0 Then rs!UFFICIALE = Numeri(uO(g, r), "-")
+    rs.Update
+End Sub
+
+' Per ogni data e ruota i codici devono essere quelli dei cinque numeri in archivio: si confrontano quantità e somme
+Private Sub ContaCodici(ByVal tb As String, ByVal sorte As Integer, ByVal d As Long, ByVal a As Long, n() As Long, ByVal col As Integer, ByVal perc As Double)
+    Dim g As Long, r As Long, m() As Byte
+    ConfrontaCodici tb, sorte, 0, m, perc
+    For g = d To a
+        For r = 0 To 10
+            If m(g, r) > 0 Then n(Year(G0 + g), col) = n(Year(G0 + g), col) + 1
+        Next
+    Next
+End Sub
+
+' m(giorno,ruota): 1 = mancano i codici, 2 = ci sono codici sbagliati da togliere e rifare
+Private Sub ConfrontaCodici(ByVal tb As String, ByVal sorte As Integer, ByVal dal As Long, m() As Byte, ByVal perc As Double)
+    Dim q() As Integer, s1() As Double, s2() As Double, rs As DAO.Recordset, x As Variant, i As Long, g As Long, r As Long, v As Double, id(1 To 10) As Long, k As Integer, nc As Integer, e1 As Double, e2 As Double, letti As Long
+    ReDim q(0 To GMAX, 0 To 10): ReDim s1(0 To GMAX, 0 To 10): ReDim s2(0 To GMAX, 0 To 10): ReDim m(0 To GMAX, 0 To 10)
+    Set rs = CurrentDb.OpenRecordset("SELECT ESTRAZIONE,RUOTA," & CampoId(sorte) & " FROM " & tb, dbOpenForwardOnly)
+    Do Until rs.EOF
+        x = rs.GetRows(20000): letti = letti + UBound(x, 2) + 1
+        For i = 0 To UBound(x, 2)
+            If Not IsNull(x(0, i)) Then
+                r = PosRuota(Nz(x(1, i), "")): g = CLng(Int(x(0, i))) - G0
+                If r >= 0 And g >= 0 And g <= GMAX Then v = Nz(x(2, i), 0): q(g, r) = q(g, r) + 1: s1(g, r) = s1(g, r) + v: s2(g, r) = s2(g, r) + v * v
+            End If
+        Next
+        Avanza perc, "controllo i codici in " & tb & " (" & Format(letti, "#,##0") & ")"
+    Loop
+    rs.Close
+    For g = 0 To GMAX
+        For r = 0 To 10
+            If vS(g, r) > 0 And g >= dal Then
+                nc = Codici(vS(g, r), sorte, id): e1 = 0: e2 = 0
+                For k = 1 To nc: e1 = e1 + id(k): e2 = e2 + CDbl(id(k)) * id(k): Next
+                If q(g, r) = 0 Then
+                    m(g, r) = 1
+                ElseIf q(g, r) <> nc Or s1(g, r) <> e1 Or s2(g, r) <> e2 Then
+                    m(g, r) = 2
+                End If
+            ElseIf q(g, r) > 0 Then
+                m(g, r) = 2
+            End If
+        Next
+    Next
+End Sub
+
+' ---------------------------------------------------------------- 3. CORREZIONE
+Public Function Uff_Correggi() As String
+    Dim d As Long, a As Long, g As Long, r As Long, nuove As Long, cambiate As Long, tolte As Long, s As String
+    On Error GoTo ERR_
+    Avvio "Correzione dell'archivio"
+    d = CLng(CDate(Param("DAL"))) - G0: a = CLng(CDate(Param("AL"))) - G0
+    If d < 0 Then d = 0
+    Avanza 2, "leggo l'archivio ufficiale": LeggiUfficiale
+    If a > uUltimo Then a = uUltimo
+    If a < d Then Err.Raise vbObjectError + 3, , "controlla le due date"
+    Avanza 5, "leggo TbDATI e TbDATI_ORDINATI": LeggiArchivio
+    s = Salvataggio(True)
+    For g = d To a
+        For r = 0 To 10
+            If vS(g, r) <> uS(g, r) Or vO(g, r) <> uO(g, r) Then
+                If vS(g, r) = 0 Then
+                    nuove = nuove + 1
+                ElseIf uS(g, r) = 0 Then
+                    tolte = tolte + 1
+                Else
+                    cambiate = cambiate + 1
+                End If
+                vS(g, r) = uS(g, r): vO(g, r) = uO(g, r)
+            End If
+        Next
+    Next
+    ScriviEstrazioni
+    s = "Estrazioni: aggiunte " & nuove & " righe, corrette " & cambiate & ", tolte " & tolte & "." & vbCrLf & Riallinea() & vbCrLf & s
+    Uff_Correggi = s
+    Chiusura s
+    Exit Function
+ERR_:
+    Uff_Correggi = "CORREZIONE NON FINITA: " & Err.Description & ". Si può premere di nuovo: riparte da dove serve."
+    Chiusura Uff_Correggi
+End Function
+
+' Riscrive TbDATI e TbDATI_ORDINATI in ordine di data e ruota. Le vecchie routine leggono per intervallo di ID:
+' gli ID devono seguire le date, altrimenti saltano estrazioni o le fanno due volte.
+Private Sub ScriviEstrazioni()
+    Dim w As DAO.Workspace, db As DAO.Database, rs As DAO.Recordset, f As DAO.Recordset, g As Long, r As Long, n(1 To 5) As Integer, k As Integer, id As Long, maxArch As Long, ia As Long, inTrans As Boolean, cc As String
+    Dim arch() As Long, conc() As String, sal() As Date
+    On Error GoTo ERR_
+    Set db = CurrentDb: Set w = DBEngine.Workspaces(0)
+    Avanza 14, "riscrivo le estrazioni in ordine di data"
+    ReDim arch(0 To GMAX, 0 To 10): ReDim conc(0 To GMAX, 0 To 10): ReDim sal(0 To GMAX, 0 To 10)
+    Set rs = db.OpenRecordset("SELECT ESTRAZIONE,RUOTA,ID_ARCH,Concorso,DATA_SALV FROM TbDATI_ORDINATI", dbOpenForwardOnly)
+    Do Until rs.EOF
+        g = CLng(rs!ESTRAZIONE) - G0: r = PosRuota(Nz(rs!RUOTA, ""))
+        If r >= 0 And g >= 0 And g <= GMAX Then arch(g, r) = Nz(rs!ID_ARCH, 0): conc(g, r) = Trim$(Nz(rs!Concorso, "")): sal(g, r) = Nz(rs!DATA_SALV, 0)
+        If Nz(rs!ID_ARCH, 0) > maxArch Then maxArch = rs!ID_ARCH
+        rs.MoveNext
+    Loop
+    rs.Close
+    db.Execute "DELETE FROM UFF_TbTMP", dbFailOnError
+    w.BeginTrans: inTrans = True
+    Set f = db.OpenRecordset("UFF_TbTMP", dbOpenDynaset, dbAppendOnly)
+    For g = 0 To GMAX
+        For r = 0 To 10
+            If vS(g, r) > 0 Then
+                id = id + 1: ia = arch(g, r): If ia = 0 Then maxArch = maxArch + 1: ia = maxArch
+                cc = conc(g, r)
+                If uN(g) > 0 Then If PrimoNumero(cc) <> uN(g) Then cc = "Concorso " & uN(g)
+                f.AddNew
+                f!id = id: f!ESTRAZIONE = CDate(G0 + g): f!RUOTA = Sigla(r): f!ID_ARCH = ia: f!DATA_SALV = IIf(sal(g, r) = 0, Now(), sal(g, r))
+                If Len(cc) > 0 Then f!Concorso = cc
+                If uN(g) > 0 Then f!NRO_ANNO = uN(g)
+                Spacchetta vS(g, r), n: For k = 1 To 5: f.Fields("O" & k) = n(k): Next
+                If vO(g, r) = 0 Then vO(g, r) = vS(g, r)
+                Spacchetta vO(g, r), n: For k = 1 To 5: f.Fields("E" & k) = n(k): Next
+                f.Update
+            End If
+        Next
+    Next
+    f.Close: w.CommitTrans: inTrans = False
+    w.BeginTrans: inTrans = True
+    db.Execute "DELETE FROM TbDATI", dbFailOnError
+    db.Execute "INSERT INTO TbDATI (ID,ESTRAZIONE,RUOTA,[1ESTR],[2ESTR],[3ESTR],[4ESTR],[5ESTR],[6ESTR],[7ESTR],[8ESTR],[9ESTR],[10ESTR],Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,ORA_SALV,DATA_AGG,ORA_AGG) SELECT ID,ESTRAZIONE,RUOTA,E1,E2,E3,E4,E5,0,0,0,0,0,Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,DATA_SALV,Date(),Now() FROM UFF_TbTMP ORDER BY ID", dbFailOnError
+    db.Execute "DELETE FROM TbDATI_ORDINATI", dbFailOnError
+    db.Execute "INSERT INTO TbDATI_ORDINATI (ID,ESTRAZIONE,RUOTA,[1ESTR],[2ESTR],[3ESTR],[4ESTR],[5ESTR],Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,ORA_SALV,DATA_AGG,ORA_AGG) SELECT ID,ESTRAZIONE,RUOTA,O1,O2,O3,O4,O5,Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,DATA_SALV,Date(),Now() FROM UFF_TbTMP ORDER BY ID", dbFailOnError
+    w.CommitTrans: inTrans = False
+    db.Execute "DELETE FROM UFF_TbTMP", dbFailOnError
+    Exit Sub
+ERR_:
+    g = Err.Number: cc = Err.Description
+    If inTrans Then w.Rollback
+    Err.Raise g, , "scrittura estrazioni: " & cc
+End Sub
+
+' ---------------------------------------------------------------- 4. NUOVE ESTRAZIONI
+' Prende dall'ufficiale tutte le date dopo l'ultima in archivio
+Public Function Uff_NuoveDaUfficiale() As String
+    Dim g As Long, r As Long, k As Integer, n(1 To 5) As Integer, rs As DAO.Recordset, righe As Long, date_ As Long, w As DAO.Workspace
+    On Error GoTo ERR_
+    Avvio "Preparo le nuove estrazioni dall'ufficiale"
+    Avanza 10, "leggo l'archivio ufficiale": LeggiUfficiale
+    Avanza 40, "leggo l'ultima data in archivio": LeggiArchivio
+    CurrentDb.Execute "DELETE FROM UFF_TbNUOVE", dbFailOnError
+    Set w = DBEngine.Workspaces(0): w.BeginTrans
+    Set rs = CurrentDb.OpenRecordset("UFF_TbNUOVE", dbOpenDynaset, dbAppendOnly)
+    For g = aUltimo + 1 To uUltimo
+        If uN(g) > 0 Then
+            date_ = date_ + 1
+            For r = 0 To 10
+                If uO(g, r) > 0 Then
+                    Spacchetta uO(g, r), n: righe = righe + 1
+                    rs.AddNew: rs!ESTRAZIONE = CDate(G0 + g): rs!RUOTA = Sigla(r): rs!NRO_ANNO = uN(g): rs!FONTE = "UFFICIALE": rs!ESITO = "UFFICIALE": rs!CARICARE = True
+                    For k = 1 To 5: rs.Fields("E" & k) = n(k): Next
+                    rs.Update
+                End If
+            Next
+        End If
+        If (g And 255) = 0 Then Avanza 50 + 45 * (g - aUltimo) / (uUltimo - aUltimo + 1), "estrazione del " & Format(G0 + g, "dd/mm/yyyy")
+    Next
+    rs.Close: w.CommitTrans
+    If righe = 0 Then
+        Uff_NuoveDaUfficiale = "Non c'è niente di nuovo: l'ultima estrazione in archivio è del " & Format(G0 + aUltimo, "dd/mm/yyyy") & ". Se ne è uscita un'altra premi Scarica Ufficiale."
+    Else
+        Uff_NuoveDaUfficiale = "Pronte " & date_ & " estrazioni (" & righe & " righe) dopo il " & Format(G0 + aUltimo, "dd/mm/yyyy") & "." & vbCrLf & "Per metterle in archivio: Carica Nuove."
+    End If
+    Chiusura Uff_NuoveDaUfficiale
+    Exit Function
+ERR_:
+    Uff_NuoveDaUfficiale = "NON RIUSCITO: " & Err.Description
+    Chiusura Uff_NuoveDaUfficiale
+End Function
+
+' Legge uno o più file Excel (separati da |). Cerca "Concorso 12 - 02/07/2020" con sotto le ruote e i cinque numeri a destra,
+' oppure righe con ruota, cinque numeri e la data prima o dopo. Ogni riga viene controllata con l'ufficiale prima di essere proposta.
+Public Function Uff_NuoveDaExcel(ByVal percorsi As String) As String
+    Dim p As Variant, xl As DAO.Database, t As DAO.TableDef, rs As DAO.Recordset, x As Variant, i As Long, c As Long, nc As Long, s As String, r As Long, k As Integer, n(1 To 5) As Integer, o(1 To 5) As Integer, dt() As Long, nr() As Integer
+    Dim fuori As DAO.Recordset, vista() As Double, car As Boolean, tot As Long, ok As Long, ko As Long, gia As Long, rip As Long, g As Long, d As Long, num As Integer, db As DAO.Database, e As String, fogli As Long
+    On Error GoTo ERR_
+    Avvio "Leggo le estrazioni da Excel"
+    Avanza 5, "leggo l'archivio ufficiale": LeggiUfficiale
+    Avanza 20, "leggo l'archivio": LeggiArchivio
+    ReDim vista(0 To GMAX, 0 To 10)
+    Set db = CurrentDb: db.Execute "DELETE FROM UFF_TbNUOVE", dbFailOnError
+    Set fuori = db.OpenRecordset("UFF_TbNUOVE", dbOpenDynaset, dbAppendOnly)
+    For Each p In Split(percorsi, "|")
+        Set xl = DBEngine.OpenDatabase(CStr(p), False, True, IIf(LCase$(Right$(p, 4)) = ".xls", "Excel 8.0", "Excel 12.0 Xml") & ";HDR=NO;IMEX=1;")
+        For Each t In xl.TableDefs
+            If Right$(Replace(t.Name, "'", ""), 1) = "$" Then
+                fogli = fogli + 1: Avanza 25 + (fogli Mod 70), Dir(p) & " foglio " & Replace(Replace(t.Name, "$", ""), "'", "")
+                Set rs = xl.OpenRecordset("SELECT * FROM [" & Replace(t.Name, "'", "") & "]", dbOpenSnapshot)
+                nc = rs.Fields.Count: ReDim dt(0 To nc): ReDim nr(0 To nc)
+                Do Until rs.EOF
+                    x = rs.GetRows(500)
+                    For i = 0 To UBound(x, 2): For c = 0 To nc - 1
+                        s = Trim$(Nz(x(c, i), "")): r = -1
+                        If Len(s) > 1 Then
+                            If InStr(1, s, "concorso", vbTextCompare) > 0 Then
+                                g = DataNelTesto(s): If g > 0 Then dt(c) = g: nr(c) = PrimoNumero(s)
+                            ElseIf c + 5 < nc Then
+                                r = RuotaDaNome(s)
+                            End If
+                        End If
+                        If r >= 0 Then
+                            g = dt(c): num = nr(c)
+                            If c > 0 Then d = DataNelTesto(Nz(x(c - 1, i), "")): If d > 0 Then g = d: num = 0
+                            If c + 6 < nc Then d = DataNelTesto(Nz(x(c + 6, i), "")): If d > 0 And InStr(1, Nz(x(c + 6, i), ""), "concorso", vbTextCompare) = 0 Then g = d: num = 0: If c + 7 < nc Then num = PrimoNumero(Nz(x(c + 7, i), ""))
+                            For k = 1 To 5
+                                n(k) = 0: If IsNumeric(Nz(x(c + k, i), "")) Then If Val(x(c + k, i)) < 100 Then n(k) = Val(x(c + k, i))
+                                o(k) = n(k)
+                            Next
+                            If g > 0 And n(1) + n(2) + n(3) + n(4) + n(5) > 0 Then
+                                tot = tot + 1: Ordina o
+                                If vista(g, r) = Impacca(o) Then
+                                    rip = rip + 1
+                                Else
+                                    If vista(g, r) > 0 Then e = "DUE VOLTE NEL FILE CON NUMERI DIVERSI": car = False Else e = EsitoRiga(g, r, o, num, car)
+                                    vista(g, r) = Impacca(o)
+                                    If e = "GIA' IN ARCHIVIO" Then
+                                        gia = gia + 1
+                                    Else
+                                        If car Then ok = ok + 1 Else ko = ko + 1
+                                        fuori.AddNew: fuori!ESTRAZIONE = CDate(G0 + g): fuori!RUOTA = Sigla(r): fuori!FONTE = Left$(Dir(p), 60): fuori!ESITO = e: fuori!CARICARE = car
+                                        fuori!NRO_ANNO = IIf(uN(g) > 0, uN(g), num)
+                                        For k = 1 To 5: fuori.Fields("E" & k) = n(k): Next
+                                        fuori.Update
+                                    End If
+                                End If
+                            End If
+                        End If
+                    Next: Next
+                Loop
+                rs.Close
+            End If
+        Next
+        xl.Close
+    Next
+    fuori.Close
+    Uff_NuoveDaExcel = "Lette " & tot & " righe: " & ok & " pronte da caricare, " & gia & " già in archivio, " & rip & " ripetute uguali nel file, " & ko & " da guardare." & vbCrLf & _
+        IIf(ko > 0, "Quelle da guardare hanno il motivo nella colonna ESITO e non vengono caricate." & vbCrLf, "") & IIf(ok > 0, "Per metterle in archivio: Carica Nuove.", "")
+    Chiusura Uff_NuoveDaExcel
+    Exit Function
+ERR_:
+    Uff_NuoveDaExcel = "LETTURA NON RIUSCITA: " & Err.Description
+    Chiusura Uff_NuoveDaExcel
+End Function
+
+' Il controllo di una riga nuova, uguale per Excel e per l'inserimento a mano. o() = numeri ordinati, num = numero di concorso scritto nel file.
+Private Function EsitoRiga(ByVal g As Long, ByVal r As Long, o() As Integer, ByVal num As Integer, car As Boolean) As String
+    Dim v As Double, d As Long
+    car = False: v = Impacca(o)
+    If Not Validi(o) Then
+        EsitoRiga = "NON VALIDA"
+    ElseIf vS(g, r) = v Then
+        EsitoRiga = "GIA' IN ARCHIVIO"
+    ElseIf g > uUltimo Then
+        EsitoRiga = "UFFICIALE NON AGGIORNATO"
+    ElseIf uS(g, r) = 0 Then
+        d = DataDelNumero(Year(G0 + g), num)
+        EsitoRiga = "DATA NON UFFICIALE" & IIf(d > 0 And d <> g, ": il concorso " & num & " è del " & Format(G0 + d, "dd/mm/yyyy"), "")
+    ElseIf uS(g, r) <> v Then
+        EsitoRiga = "NUMERI DIVERSI DALL'UFFICIALE"
+    ElseIf vS(g, r) <> 0 Then
+        EsitoRiga = "IN ARCHIVIO CON ALTRI NUMERI"
+    Else
+        car = True: EsitoRiga = "OK": If num > 0 And num <> uN(g) Then EsitoRiga = "OK, concorso corretto (nel file " & num & ")"
+    End If
+End Function
+
+' Giorno del concorso numero num dell'anno, secondo l'ufficiale (0 se non c'è)
+Private Function DataDelNumero(ByVal anno As Integer, ByVal num As Integer) As Long
+    Dim g As Long
+    If num < 1 Or anno < 1939 Then Exit Function
+    For g = CLng(DateSerial(anno, 1, 1)) - G0 To CLng(DateSerial(anno, 12, 31)) - G0
+        If g >= 0 And g <= GMAX Then If uN(g) = num Then DataDelNumero = g: Exit Function
+    Next
+End Function
+
+' Prepara a mano un concorso (11 ruote) nella linguetta NUOVE ESTRAZIONI. Se è già in archivio lo dice e si ferma.
+Public Function Uff_Concorso(ByVal anno As Integer, ByVal num As Integer, Optional ByVal giorno As Variant) As String
+    Dim g As Long, r As Long, k As Integer, n(1 To 5) As Integer, rs As DAO.Recordset, c As Long, uff As Boolean
+    On Error GoTo ERR_
+    Avvio "Concorso " & num & " del " & anno
+    Avanza 10, "leggo l'archivio ufficiale": LeggiUfficiale
+    Avanza 50, "leggo l'archivio": LeggiArchivio
+    g = DataDelNumero(anno, num): uff = (g > 0)
+    If Not uff Then
+        If Not IsDate(Nz(giorno, "")) Then Err.Raise vbObjectError + 5, , "il concorso " & num & " del " & anno & " non c'è nell'ufficiale. Premi Scarica Ufficiale, oppure scrivi anche la data"
+        g = CLng(CDate(giorno)) - G0
+        If g <= uUltimo Then Err.Raise vbObjectError + 5, , "il " & Format(G0 + g, "dd/mm/yyyy") & " non c'è stato il concorso " & num & " del " & anno
+        If g > GMAX Or Year(G0 + g) <> anno Then Err.Raise vbObjectError + 5, , "la data non è dell'anno " & anno
+    End If
+    For r = 0 To 10: If vS(g, r) <> 0 Then c = c + 1
+    Next
+    If c > 0 And (c = 11 Or Not uff) Then Err.Raise vbObjectError + 5, , "GIA' IN ARCHIVIO: concorso " & num & " del " & Format(G0 + g, "dd/mm/yyyy") & ", " & c & " ruote"
+    CurrentDb.Execute "DELETE FROM UFF_TbNUOVE", dbFailOnError
+    Set rs = CurrentDb.OpenRecordset("UFF_TbNUOVE", dbOpenDynaset, dbAppendOnly): c = 0
+    For r = 0 To 10
+        If vS(g, r) = 0 And (uS(g, r) > 0 Or Not uff) Then
+            c = c + 1: rs.AddNew: rs!ESTRAZIONE = CDate(G0 + g): rs!RUOTA = Sigla(r): rs!NRO_ANNO = num: rs!FONTE = "A MANO": rs!CARICARE = uff: rs!ESITO = IIf(uff, "OK", "SCRIVI I NUMERI E SPUNTA CARICARE")
+            If uff Then Spacchetta uO(g, r), n: For k = 1 To 5: rs.Fields("E" & k) = n(k): Next
+            rs.Update
+        End If
+    Next
+    rs.Close
+    Uff_Concorso = IIf(c = 0, "Il concorso è già completo.", "Concorso " & num & " del " & Format(G0 + g, "dd/mm/yyyy") & ": " & c & " ruote pronte" & IIf(uff, " con i numeri ufficiali", ", scrivi i numeri") & "." & vbCrLf & "Poi Carica Nuove.")
+    Chiusura Uff_Concorso
+    Exit Function
+ERR_:
+    Uff_Concorso = Err.Description
+    Chiusura Uff_Concorso
+End Function
+
+' Elenco dei concorsi per la linguetta CONCORSI: uno per data, con quante ruote ci sono e che cosa non va
+Public Function Uff_Concorsi() As String
+    On Error GoTo ERR_
+    Avvio "Controllo dei concorsi"
+    Avanza 10, "leggo l'archivio ufficiale": LeggiUfficiale
+    Avanza 40, "leggo l'archivio": LeggiArchivio
+    Uff_Concorsi = ScriviConcorsi()
+    Chiusura Uff_Concorsi
+    Exit Function
+ERR_:
+    Uff_Concorsi = "CONTROLLO NON FINITO: " & Err.Description
+    Chiusura Uff_Concorsi
+End Function
+
+Private Function ScriviConcorsi() As String
+    Dim g As Long, r As Long, a As Long, u As Long, dop As Long, div As Long, piu As Long, sn As Long, e As String, rs As DAO.Recordset, w As DAO.Workspace, tot As Long, ko As Long, nu As Integer, daCar As Long, doppi As Long
+    Avanza 90, "preparo l'elenco dei concorsi"
+    CurrentDb.Execute "DELETE FROM UFF_TbCONCORSI", dbFailOnError
+    Set w = DBEngine.Workspaces(0): w.BeginTrans
+    Set rs = CurrentDb.OpenRecordset("UFF_TbCONCORSI", dbOpenDynaset, dbAppendOnly)
+    For g = 0 To IIf(uUltimo > aUltimo, uUltimo, aUltimo)
+        a = 0: u = 0: dop = 0: div = 0: piu = 0: sn = 0: nu = uN(g)
+        For r = 0 To 10
+            If uS(g, r) > 0 Then u = u + 1
+            If vS(g, r) <> 0 Then
+                a = a + 1: If vDop(g, r) > 1 Then dop = dop + 1
+                If uS(g, r) = 0 Then piu = piu + 1 Else If uS(g, r) <> vS(g, r) Then div = div + 1
+                If vN(g, r) <> uN(g) Then sn = sn + 1
+                If nu = 0 Then nu = vN(g, r)
+            End If
+        Next
+        If a + u > 0 Then
+            tot = tot + 1
+            If dop > 0 Then
+                e = "INSERITO DUE VOLTE": doppi = doppi + 1
+            ElseIf a = 0 Then
+                e = IIf(g > aUltimo, "DA CARICARE", "MANCA")
+            ElseIf u = 0 Then
+                e = IIf(g > uUltimo, "UFFICIALE NON AGGIORNATO", "DATA NON UFFICIALE")
+            ElseIf div > 0 Then
+                e = "NUMERI DIVERSI"
+            ElseIf piu > 0 Then
+                e = "RUOTE IN PIU'"
+            ElseIf a < u Then
+                e = "INCOMPLETO"
+            ElseIf sn > 0 Then
+                e = "SENZA NUMERO"
+            Else
+                e = "OK"
+            End If
+            If e = "DA CARICARE" Then daCar = daCar + 1 Else If e <> "OK" Then ko = ko + 1
+            rs.AddNew: rs!ESTRAZIONE = CDate(G0 + g): rs!ANNO = Year(G0 + g): rs!MESE = Month(G0 + g): rs!RUOTE = a: rs!RUOTE_UFF = u: rs!ESITO = e: If nu > 0 Then rs!NRO_ANNO = nu
+            rs.Update
+        End If
+    Next
+    rs.Close: w.CommitTrans
+    ScriviConcorsi = "Concorsi: " & tot & ". A posto " & (tot - ko - daCar) & ", da sistemare " & ko & " (inseriti due volte " & doppi & "), da caricare " & daCar & "."
+End Function
+
+' Mette in archivio le righe di UFF_TbNUOVE con CARICARE = Sì, poi riallinea codici e archivi
+Public Function Uff_Carica() As String
+    Dim rs As DAO.Recordset, f As DAO.Recordset, db As DAO.Database, w As DAO.Workspace, g As Long, r As Long, k As Integer, n(1 To 5) As Integer, messe As Long, saltate As Long, o(1 To 5) As Integer, e As String, car As Boolean, inCoda As Boolean, s As String, id As Long, ia As Long, inTrans As Boolean
+    On Error GoTo ERR_
+    Avvio "Carico le nuove estrazioni"
+    Avanza 2, "leggo l'archivio ufficiale": LeggiUfficiale
+    Avanza 5, "leggo l'archivio": LeggiArchivio
+    s = Salvataggio(False)
+    Set db = CurrentDb: Set w = DBEngine.Workspaces(0)
+    inCoda = Nz(DMin("ESTRAZIONE", "UFF_TbNUOVE", "CARICARE=True"), 0) > G0 + aUltimo
+    If inCoda Then id = DMax("ID", "TbDATI_ORDINATI"): ia = DMax("ID_ARCH", "TbDATI_ORDINATI"): If DMax("ID", "TbDATI") > id Then id = DMax("ID", "TbDATI")
+    db.Execute "DELETE FROM UFF_TbTMP", dbFailOnError
+    w.BeginTrans: inTrans = True
+    If inCoda Then Set f = db.OpenRecordset("UFF_TbTMP", dbOpenDynaset, dbAppendOnly)
+    ' ordine delle ruote come nel resto dell'archivio
+    Set rs = db.OpenRecordset("SELECT * FROM UFF_TbNUOVE WHERE CARICARE=True ORDER BY ESTRAZIONE, InStr('" & RUOTE & "',RUOTA)", dbOpenDynaset)
+    Do Until rs.EOF
+        g = CLng(rs!ESTRAZIONE) - G0: r = PosRuota(Nz(rs!RUOTA, ""))
+        For k = 1 To 5: n(k) = Nz(rs.Fields("E" & k), 0): Next
+        If r >= 0 And g >= 0 And g <= GMAX Then
+            For k = 1 To 5: o(k) = n(k): Next
+            Ordina o: e = EsitoRiga(g, r, o, 0, car)
+            If Not car And e <> "UFFICIALE NON AGGIORNATO" Then
+                saltate = saltate + 1: rs.Edit: rs!CARICARE = False: rs!ESITO = e: rs.Update
+            Else
+                vO(g, r) = Impacca(n)
+                If inCoda Then
+                    id = id + 1: ia = ia + 1
+                    f.AddNew: f!id = id: f!ID_ARCH = ia: f!ESTRAZIONE = rs!ESTRAZIONE: f!RUOTA = Sigla(r): f!DATA_SALV = Now()
+                    If Nz(rs!NRO_ANNO, 0) > 0 Then f!NRO_ANNO = rs!NRO_ANNO: f!Concorso = "Concorso " & rs!NRO_ANNO
+                    For k = 1 To 5: f.Fields("E" & k) = n(k): Next
+                End If
+                Ordina n
+                If inCoda Then
+                    For k = 1 To 5: f.Fields("O" & k) = n(k): Next
+                    f.Update
+                End If
+                vS(g, r) = Impacca(n): messe = messe + 1
+            End If
+        Else
+            saltate = saltate + 1
+        End If
+        rs.MoveNext
+    Loop
+    rs.Close
+    If inCoda Then
+        f.Close
+        db.Execute "INSERT INTO TbDATI (ID,ESTRAZIONE,RUOTA,[1ESTR],[2ESTR],[3ESTR],[4ESTR],[5ESTR],[6ESTR],[7ESTR],[8ESTR],[9ESTR],[10ESTR],Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,ORA_SALV) SELECT ID,ESTRAZIONE,RUOTA,E1,E2,E3,E4,E5,0,0,0,0,0,Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,DATA_SALV FROM UFF_TbTMP ORDER BY ID", dbFailOnError
+        db.Execute "INSERT INTO TbDATI_ORDINATI (ID,ESTRAZIONE,RUOTA,[1ESTR],[2ESTR],[3ESTR],[4ESTR],[5ESTR],Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,ORA_SALV) SELECT ID,ESTRAZIONE,RUOTA,O1,O2,O3,O4,O5,Concorso,NRO_ANNO,ID_ARCH,DATA_SALV,DATA_SALV FROM UFF_TbTMP ORDER BY ID", dbFailOnError
+    End If
+    w.CommitTrans: inTrans = False
+    If messe > 0 And Not inCoda Then ScriviEstrazioni
+    s = "Caricate " & messe & " righe" & IIf(saltate > 0, ", non caricate " & saltate & " (motivo nella colonna ESITO)", "") & "." & vbCrLf & Riallinea() & vbCrLf & s
+    db.Execute "UPDATE UFF_TbNUOVE SET CARICARE=False, ESITO='CARICATA' WHERE CARICARE=True", dbFailOnError
+    Uff_Carica = s
+    Chiusura s
+    Exit Function
+ERR_:
+    Uff_Carica = "CARICAMENTO NON FINITO: " & Err.Description & ". Si può premere di nuovo: non crea doppioni."
+    If inTrans Then w.Rollback
+    Chiusura Uff_Carica
+End Function
+
+' ---------------------------------------------------------------- 5. RIALLINEAMENTO
+Public Function Uff_Ricalcola() As String
+    On Error GoTo ERR_
+    Avvio "Ricalcolo dei codici e degli archivi"
+    Avanza 2, "leggo l'archivio ufficiale": LeggiUfficiale
+    Avanza 5, "leggo l'archivio": LeggiArchivio
+    Uff_Ricalcola = Riallinea()
+    Chiusura Uff_Ricalcola
+    Exit Function
+ERR_:
+    Uff_Ricalcola = "RICALCOLO NON FINITO: " & Err.Description & ". Si può premere di nuovo."
+    Chiusura Uff_Ricalcola
+End Function
+
+' Porta codici, archivi e basi allo stato delle estrazioni. Tocca solo quello che è diverso: ripeterlo non fa danni.
+Private Function Riallinea() As String
+    Dim da As Long, dt As Long, dq As Long, s As String
+    LeggiArchivio
+    da = CLng(CDate(Param("AMB_NE_DAL"))) - G0: dt = CLng(CDate(Param("TERN_NE_DAL"))) - G0: dq = CLng(CDate(Param("QUAT_NE_DAL"))) - G0
+    s = "Codici rifatti (data e ruota): ambi " & SistemaCodici("TbAMB_CODICI", 2, 0, 18)
+    s = s & ", ambi non estr. " & SistemaCodici("TbAMB_CODICI_NON_ESTRATTI", 2, da, 25)
+    s = s & ", terni " & SistemaCodici("TbTERN_CODICI", 3, 0, 28)
+    s = s & ", terni non estr. " & SistemaCodici("TbTERN_CODICI_NON_ESTRATTI", 3, dt, 38)
+    s = s & ", quaterne " & SistemaCodici("TbQUAT_CODICI", 4, 0, 46)
+    s = s & ", quaterne non estr. " & SistemaCodici("TbQUAT_CODICI_NON_ESTRATTI", 4, dq, 52) & "." & vbCrLf
+    s = s & "Mai usciti: ambi " & SistemaArchivio("TbAMB_ARCHIVIO", 2, 0, 58)
+    s = s & " (dal " & Param("AMB_NE_DAL") & " " & SistemaArchivio("TbAMB_ARCHIVIO_NON_ESTRATTI", 2, da, 59) & ")"
+    s = s & ", terni " & SistemaArchivio("TbTERN_ARCHIVIO", 3, 0, 60)
+    s = s & " (dal " & Param("TERN_NE_DAL") & " " & SistemaArchivio("TbTERN_ARCHIVIO_NON_ESTRATTI", 3, dt, 64) & ")"
+    s = s & ", quaterne " & SistemaArchivio("TbQUAT_ARCHIVIO", 4, 0, 68)
+    s = s & " (dal " & Param("QUAT_NE_DAL") & " " & SistemaArchivio("TbQUAT_ARCHIVIO_NON_ESTRATTI", 4, dq, 80) & ")." & vbCrLf
+    Uff_Basi
+    ScriviConcorsi
+    Riallinea = s & "Ultima estrazione in archivio: " & Format(G0 + aUltimo, "dd/mm/yyyy") & "."
+End Function
+
+Private Function SistemaCodici(ByVal tb As String, ByVal sorte As Integer, ByVal dal As Long, ByVal perc As Double) As Long
+    Dim m() As Byte, g As Long, r As Long, togli As Boolean, rs As DAO.Recordset, w As DAO.Workspace, bd As DAO.Database, nome As String, id(1 To 10) As Long, k As Integer, nc As Integer, conta As Long, fatte As Long, arch() As Long, conc() As String, haArch As Boolean, inTrans As Boolean, en As Long, ed As String
+    On Error GoTo ERR_
+    ConfrontaCodici tb, sorte, dal, m, perc
+    For g = 0 To GMAX: For r = 0 To 10
+        If m(g, r) > 0 Then conta = conta + 1: If m(g, r) = 2 Then togli = True
+    Next: Next
+    If conta = 0 Then Exit Function
+    Set w = DBEngine.Workspaces(0): Set bd = Dietro(tb, nome)
+    If togli Then
+        Avanza perc, "tolgo i codici sbagliati da " & tb
+        Set rs = bd.OpenRecordset(nome, dbOpenTable): w.BeginTrans: inTrans = True
+        Do Until rs.EOF
+            If IsNull(rs!ESTRAZIONE) Then
+                g = -1
+            Else
+                g = CLng(Int(rs!ESTRAZIONE)) - G0
+            End If
+            r = PosRuota(Nz(rs!RUOTA, ""))
+            If g >= 0 And g <= GMAX And r >= 0 Then If m(g, r) = 2 Then rs.Delete: fatte = fatte + 1: If fatte Mod 20000 = 0 Then w.CommitTrans: w.BeginTrans: Avanza perc, "tolgo i codici sbagliati da " & tb & " (" & Format(fatte, "#,##0") & ")"
+            rs.MoveNext
+        Loop
+        w.CommitTrans: inTrans = False: rs.Close
+    End If
+    ReDim arch(0 To GMAX, 0 To 10): ReDim conc(0 To GMAX, 0 To 10)
+    Set rs = CurrentDb.OpenRecordset("SELECT ESTRAZIONE,RUOTA,ID_ARCH,Concorso FROM TbDATI_ORDINATI", dbOpenForwardOnly)
+    Do Until rs.EOF
+        g = CLng(rs!ESTRAZIONE) - G0: r = PosRuota(Nz(rs!RUOTA, ""))
+        If r >= 0 And g >= 0 And g <= GMAX Then arch(g, r) = Nz(rs!ID_ARCH, 0): conc(g, r) = Nz(rs!Concorso, "")
+        rs.MoveNext
+    Loop
+    rs.Close
+    haArch = (sorte > 2): fatte = 0
+    Set rs = bd.OpenRecordset(nome, dbOpenTable): w.BeginTrans: inTrans = True
+    For g = 0 To GMAX: For r = 0 To 10
+        If m(g, r) > 0 And vS(g, r) > 0 And g >= dal Then
+            nc = Codici(vS(g, r), sorte, id)
+            For k = 1 To nc
+                rs.AddNew
+                rs.Fields(CampoId(sorte)) = id(k): rs!ESTRAZIONE = CDate(G0 + g): rs!RUOTA = Sigla(r)
+                If Len(conc(g, r)) > 0 Then rs!Concorso = conc(g, r)
+                If haArch Then rs!ID_ARCH = arch(g, r)
+                rs!DATA_SALV = Date: rs!ORA_SALV = Time()
+                rs.Update
+            Next
+            fatte = fatte + nc
+            If fatte Mod 20000 < nc Then w.CommitTrans: w.BeginTrans: Avanza perc + 2, "scrivo i codici in " & tb & " (" & Format(fatte, "#,##0") & " di circa " & Format(conta * nc, "#,##0") & ")"
+        End If
+    Next: Next
+    w.CommitTrans: inTrans = False: rs.Close: bd.Close
+    SistemaCodici = conta
+    Exit Function
+ERR_:
+    en = Err.Number: ed = Err.Description
+    If inTrans Then w.Rollback
+    Err.Raise en, , tb & ": " & ed
+End Function
+
+' Stato di ogni combinazione: uscita sì o no, volte, ruote, ultima data, Nazionale. Restituisce quante non sono mai uscite.
+' Schede, descrizioni, giocate, scelte e controllate non vengono toccate.
+Private Function SistemaArchivio(ByVal tb As String, ByVal sorte As Integer, ByVal dal As Long, ByVal perc As Double) As Long
+    Dim cnt() As Long, ult() As Long, msk() As Integer, tot As Long, g As Long, r As Long, id(1 To 10) As Long, k As Integer, nc As Integer, p2(0 To 10) As Integer, rt As Integer, i As Long, letti As Long
+    Dim rs As DAO.Recordset, bd As DAO.Database, nome As String, w As DAO.Workspace, fId As DAO.Field, fSt As DAO.Field, fRn As DAO.Field, fN As DAO.Field, fR As DAO.Field, fU As DAO.Field, u As Long, camb As Long, inTrans As Boolean, en As Long, ed As String, ricomincia As Long
+    On Error GoTo ERR_
+    tot = Choose(sorte - 1, 4005, 117480, 2555190)
+    ReDim cnt(1 To tot): ReDim ult(1 To tot): ReDim msk(1 To tot)
+    For k = 0 To 10: p2(k) = 2 ^ k: Next
+    For g = IIf(dal < 0, 0, dal) To GMAX: For r = 0 To 10
+        If vS(g, r) > 0 Then
+            nc = Codici(vS(g, r), sorte, id)
+            For k = 1 To nc: i = id(k): cnt(i) = cnt(i) + 1: ult(i) = G0 + g: msk(i) = msk(i) Or p2(r): Next
+        End If
+    Next: Next
+    Set w = DBEngine.Workspaces(0): Set bd = Dietro(tb, nome)
+    Set rs = bd.OpenRecordset(nome, dbOpenTable)
+    Set fId = rs.Fields(CampoId(sorte)): Set fSt = rs!FLAG_ST_ESTR: Set fRn = rs!FLAG_RUOTA_NZ: Set fN = rs!NRO_ESTR: Set fR = rs!RUOTE_ESTR: Set fU = rs!ULT_ESTRAZIONE
+    w.BeginTrans: inTrans = True
+    Do Until rs.EOF
+        i = Nz(fId.Value, 0): letti = letti + 1
+        If i > 0 And i <= tot Then
+            rt = 0
+            For k = 0 To 10: If (msk(i) And p2(k)) <> 0 Then rt = rt + 1
+            Next
+            If cnt(i) = 0 Then SistemaArchivio = SistemaArchivio + 1
+            If IsNull(fU.Value) Then u = 0 Else u = CLng(Int(fU.Value))
+            If Nz(fN.Value, 0) <> cnt(i) Or u <> ult(i) Or Nz(fR.Value, 0) <> rt Or fSt.Value <> (cnt(i) > 0) Or fRn.Value <> ((msk(i) And p2(10)) <> 0) Then
+                rs.Edit
+                fSt.Value = (cnt(i) > 0): fRn.Value = ((msk(i) And p2(10)) <> 0): fN.Value = cnt(i): fR.Value = rt
+                If ult(i) = 0 Then fU.Value = Null Else fU.Value = CDate(ult(i))
+                rs!DATA_AGG = Date: rs!ORA_AGG = Time()
+                rs.Update: camb = camb + 1
+                If camb Mod 20000 = 0 Then w.CommitTrans: w.BeginTrans
+            End If
+        End If
+        If letti Mod 50000 = 0 Then Avanza perc + 10 * letti / 2555190, "aggiorno " & tb & " (" & Format(letti, "#,##0") & " di " & Format(tot, "#,##0") & ")"
+        rs.MoveNext
+    Loop
+    w.CommitTrans: inTrans = False: rs.Close: bd.Close
+    Exit Function
+ERR_:
+    en = Err.Number: ed = Err.Description
+    If inTrans Then w.Rollback
+    Err.Raise en, , tb & ": " & ed
+End Function
+
+' Basi dei terni (1e2) e delle quaterne (1e2e3): uscite per mese dell'ultimo anno in archivio e, per le quaterne, per ogni anno.
+' Le colonne degli anni che mancano vengono aggiunte da sole.
+Public Function Uff_Basi() As String
+    Dim y As Integer, y0 As Integer, g As Long, r As Long, n(1 To 5) As Integer, a As Integer, b As Integer, c As Integer, d As Integer, i As Long, col As Integer
+    Dim mt() As Long, ut() As Long, mq() As Long, aq() As Long, uq() As Long
+    On Error GoTo ERR_
+    If aUltimo = 0 Then LeggiArchivio
+    Avanza 92, "ricalcolo le basi dei terni e delle quaterne"
+    y0 = Year(G0 + aUltimo)
+    AggiungiAnni "QUAT_Tb20_ARCHIVIO_BASI_1e2e3", y0
+    ReDim mt(1 To 4005, 1 To 12): ReDim ut(1 To 4005): ReDim mq(1 To 117480, 1 To 12): ReDim aq(1 To 117480, 1999 To y0): ReDim uq(1 To 117480)
+    For g = 0 To GMAX: For r = 0 To 10
+        If vS(g, r) > 0 Then
+            y = Year(G0 + g): Spacchetta vS(g, r), n: col = IIf(y < 2000, 1999, y)
+            For a = 1 To 3: For b = a + 1 To 4: For c = b + 1 To 5
+                If y = y0 Then i = IdAmbo(n(a), n(b)): mt(i, Month(G0 + g)) = mt(i, Month(G0 + g)) + 1: ut(i) = G0 + g
+                If c < 5 Then
+                    For d = c + 1 To 5
+                        i = IdTerno(n(a), n(b), n(c)): aq(i, col) = aq(i, col) + 1: uq(i) = G0 + g
+                        If y = y0 Then mq(i, Month(G0 + g)) = mq(i, Month(G0 + g)) + 1
+                    Next
+                End If
+            Next: Next: Next
+        End If
+    Next: Next
+    ScriviBasi "TERN_Tb20_ARCHIVIO_BASI_1e2", "ID_AMB", mt, ut, aq, False, y0
+    ScriviBasi "QUAT_Tb20_ARCHIVIO_BASI_1e2e3", "ID_TERN", mq, uq, aq, True, y0
+    Uff_Basi = "Basi ricalcolate per il " & y0
+    Exit Function
+ERR_:
+    Err.Raise Err.Number, , "basi: " & Err.Description
+End Function
+
+' La usa la vecchia routine delle quaterne (Costr.Codici) al posto del suo conteggio, che dal 2016 scriveva sopra la colonna 1939-1999
+Public Function Uff_BasiCorrenti() As String
+    On Error GoTo ERR_
+    Avvio "Basi dei terni e delle quaterne"
+    LeggiArchivio
+    Uff_BasiCorrenti = Uff_Basi()
+    Chiusura Uff_BasiCorrenti
+    Exit Function
+ERR_:
+    Uff_BasiCorrenti = "BASI NON RICALCOLATE: " & Err.Description
+    Chiusura Uff_BasiCorrenti
+End Function
+
+Private Sub ScriviBasi(ByVal tb As String, ByVal campo As String, m() As Long, u() As Long, an() As Long, ByVal conAnni As Boolean, ByVal y0 As Integer)
+    Dim rs As DAO.Recordset, w As DAO.Workspace, bd As DAO.Database, nome As String, k As Integer, i As Long, tm As Long, ta As Long, diverso As Boolean, y As Integer, mesi As Variant, letti As Long, uu As Long, nomeAnno As String, inTrans As Boolean, en As Long, ed As String
+    On Error GoTo ERR_
+    mesi = Array("GENN", "FEBB", "MAR", "APR", "MAGG", "GIUG", "LUG", "AGO", "SETT", "OTT", "NOV", "DIC")
+    Set w = DBEngine.Workspaces(0): Set bd = Dietro(tb, nome): Set rs = bd.OpenRecordset(nome, dbOpenTable): w.BeginTrans: inTrans = True
+    Do Until rs.EOF
+        i = Nz(rs.Fields(campo), 0): letti = letti + 1
+        If i > 0 And i <= UBound(u) Then
+            tm = 0: ta = 0: diverso = False
+            For k = 1 To 12: tm = tm + m(i, k): If Nz(rs.Fields(mesi(k - 1)), -1) <> m(i, k) Then diverso = True
+            Next
+            If conAnni Then
+                For y = 1999 To y0
+                    nomeAnno = IIf(y = 1999, "1939-1999", CStr(y)): ta = ta + an(i, y): If Nz(rs.Fields(nomeAnno), -1) <> an(i, y) Then diverso = True
+                Next
+                If Nz(rs!TOT_NRO_ESTR_ANNI, -1) <> ta Then diverso = True
+            End If
+            If Nz(rs!TOT_NRO_ESTR, -1) <> tm Then diverso = True
+            If IsNull(rs!ESTRAZIONE) Then uu = 0 Else uu = CLng(Int(rs!ESTRAZIONE))
+            If uu <> u(i) Then diverso = True
+            If diverso Then
+                rs.Edit
+                For k = 1 To 12: rs.Fields(mesi(k - 1)) = m(i, k): Next
+                If conAnni Then
+                    For y = 1999 To y0: rs.Fields(IIf(y = 1999, "1939-1999", CStr(y))) = an(i, y): Next
+                    rs!TOT_NRO_ESTR_ANNI = ta
+                End If
+                rs!TOT_NRO_ESTR = tm: If u(i) = 0 Then rs!ESTRAZIONE = Null Else rs!ESTRAZIONE = CDate(u(i))
+                rs!DATA_AGG = Date: rs!ORA_AGG = Time(): rs.Update
+            End If
+        End If
+        If letti Mod 20000 = 0 Then w.CommitTrans: w.BeginTrans: Avanza 93 + 5 * letti / 117480, "aggiorno " & tb & " (" & Format(letti, "#,##0") & ")"
+        rs.MoveNext
+    Loop
+    w.CommitTrans: inTrans = False: rs.Close: bd.Close
+    Exit Sub
+ERR_:
+    en = Err.Number: ed = Err.Description
+    If inTrans Then w.Rollback
+    Err.Raise en, , tb & ": " & ed
+End Sub
+
+Private Sub AggiungiAnni(ByVal tb As String, ByVal y0 As Integer)
+    Dim bd As DAO.Database, nome As String, y As Integer, c As Boolean
+    Set bd = Dietro(tb, nome)
+    For y = 2000 To y0
+        If Not HaCampo(bd.TableDefs(nome), CStr(y)) Then bd.Execute "ALTER TABLE [" & nome & "] ADD COLUMN [" & y & "] LONG", dbFailOnError: c = True
+    Next
+    bd.Close
+    If c Then Base.TableDefs(tb).RefreshLink
+End Sub
+
+' Aggiunge a TbDATI e TbDATI_ORDINATI la colonna NRO_ANNO, se non c'è
+Private Sub Uff_ColonnaNumero()
+    Dim t As Variant, bd As DAO.Database, nome As String
+    For Each t In Array("TbDATI", "TbDATI_ORDINATI")
+        If Not HaCampo(Base.TableDefs(t), "NRO_ANNO") Then
+            Set bd = Dietro(t, nome)
+            If Not HaCampo(bd.TableDefs(nome), "NRO_ANNO") Then bd.Execute "ALTER TABLE [" & nome & "] ADD COLUMN NRO_ANNO SHORT", dbFailOnError
+            bd.Close: Base.TableDefs(t).RefreshLink
+        End If
+    Next
+End Sub
+
+' ---------------------------------------------------------------- LETTURA ARCHIVIO
+Private Sub LeggiArchivio()
+    Dim rs As DAO.Recordset, x As Variant, i As Long, k As Integer, g As Long, r As Long, n(1 To 5) As Integer, giro As Integer
+    ReDim vS(0 To GMAX, 0 To 10): ReDim vO(0 To GMAX, 0 To 10): ReDim vSO(0 To GMAX, 0 To 10): ReDim vN(0 To GMAX, 0 To 10): ReDim vDop(0 To GMAX, 0 To 10)
+    Uff_ColonnaNumero
+    aPrimo = GMAX: aUltimo = 0
+    For giro = 1 To 2
+        Set rs = CurrentDb.OpenRecordset("SELECT ESTRAZIONE,RUOTA,[1ESTR],[2ESTR],[3ESTR],[4ESTR],[5ESTR],NRO_ANNO FROM " & IIf(giro = 1, "TbDATI_ORDINATI", "TbDATI"), dbOpenForwardOnly)
+        Do Until rs.EOF
+            x = rs.GetRows(5000)
+            For i = 0 To UBound(x, 2)
+                If Not IsNull(x(0, i)) Then
+                    g = CLng(Int(x(0, i))) - G0: r = PosRuota(Nz(x(1, i), ""))
+                    If r >= 0 And g >= 0 And g <= GMAX Then
+                        For k = 1 To 5: n(k) = Nz(x(k + 1, i), 0): Next
+                        If giro = 1 Then
+                            Ordina n: If Validi(n) Then vS(g, r) = Impacca(n) Else vS(g, r) = -1
+                            vN(g, r) = Nz(x(7, i), 0): vDop(g, r) = vDop(g, r) + 1
+                            If g < aPrimo Then aPrimo = g
+                            If g > aUltimo Then aUltimo = g
+                        Else
+                            vO(g, r) = Impacca(n): Ordina n: vSO(g, r) = Impacca(n)
+                        End If
+                    End If
+                End If
+            Next
+        Loop
+        rs.Close
+    Next
+End Sub
+
+' ---------------------------------------------------------------- CODICI: il posto della combinazione nell'elenco ordinato
+Public Function IdAmbo(ByVal a As Long, ByVal b As Long) As Long
+    IdAmbo = (a - 1) * (180 - a) \ 2 + b - a
+End Function
+
+Public Function IdTerno(ByVal a As Long, ByVal b As Long, ByVal c As Long) As Long
+    IdTerno = C3(90) - C3(91 - a) + (C2(90 - a) - C2(91 - b)) + (c - b)
+End Function
+
+Public Function IdQuaterna(ByVal a As Long, ByVal b As Long, ByVal c As Long, ByVal d As Long) As Long
+    IdQuaterna = C4(90) - C4(91 - a) + (C3(90 - a) - C3(91 - b)) + (C2(90 - b) - C2(91 - c)) + (d - c)
+End Function
+
+Private Function C2(ByVal n As Long) As Long
+    C2 = n * (n - 1) \ 2
+End Function
+Private Function C3(ByVal n As Long) As Long
+    C3 = n * (n - 1) * (n - 2) \ 6
+End Function
+Private Function C4(ByVal n As Long) As Long
+    C4 = n * (n - 1) * (n - 2) * (n - 3) \ 24
+End Function
+
+Private Function Codici(ByVal v As Double, ByVal sorte As Integer, id() As Long) As Integer
+    Dim n(1 To 5) As Integer, a As Integer, b As Integer, c As Integer, k As Integer
+    Spacchetta v, n
+    Select Case sorte
+    Case 2
+        For a = 1 To 4: For b = a + 1 To 5: k = k + 1: id(k) = IdAmbo(n(a), n(b)): Next: Next
+    Case 3
+        For a = 1 To 3: For b = a + 1 To 4: For c = b + 1 To 5: k = k + 1: id(k) = IdTerno(n(a), n(b), n(c)): Next: Next: Next
+    Case 4
+        id(1) = IdQuaterna(n(1), n(2), n(3), n(4)): id(2) = IdQuaterna(n(1), n(2), n(3), n(5)): id(3) = IdQuaterna(n(1), n(2), n(4), n(5))
+        id(4) = IdQuaterna(n(1), n(3), n(4), n(5)): id(5) = IdQuaterna(n(2), n(3), n(4), n(5)): k = 5
+    End Select
+    Codici = k
+End Function
+
+' ---------------------------------------------------------------- SERVIZI
+Private Function CampoId(ByVal sorte As Integer) As String
+    CampoId = Choose(sorte - 1, "ID_AMB", "ID_TERN", "ID_QUAT")
+End Function
+
+Private Function PosRuota(ByVal s As String) As Long
+    PosRuota = InStr(1, RUOTE, s, vbTextCompare)
+    If Len(s) <> 2 Or PosRuota Mod 2 = 0 Then PosRuota = -1 Else PosRuota = PosRuota \ 2
+End Function
+
+Private Function Sigla(ByVal r As Long) As String
+    Sigla = Mid$(RUOTE, r * 2 + 1, 2)
+End Function
+
+Private Function RuotaDaNome(ByVal s As String) As Long
+    Dim v As Variant, i As Integer
+    If StrComp(Left$(s, 6), "ruota ", vbTextCompare) = 0 Then s = Mid$(s, 7)
+    RuotaDaNome = PosRuota(s): If RuotaDaNome >= 0 Then Exit Function
+    v = Array("BARI", "FIRENZE", "MILANO", "NAPOLI", "PALERMO", "ROMA", "TORINO", "VENEZIA", "GENOVA", "CAGLIARI", "NAZIONALE")
+    For i = 0 To 10: If StrComp(v(i), s, vbTextCompare) = 0 Then RuotaDaNome = i: Exit Function
+    Next
+End Function
+
+Private Function Impacca(n() As Integer) As Double
+    Impacca = (((n(1) * 100# + n(2)) * 100# + n(3)) * 100# + n(4)) * 100# + n(5)
+End Function
+
+Private Sub Spacchetta(ByVal v As Double, n() As Integer)
+    Dim k As Integer, q As Double
+    For k = 5 To 1 Step -1: q = Int(v / 100#): n(k) = v - q * 100#: v = q: Next
+End Sub
+
+Private Function Numeri(ByVal v As Double, ByVal sep As String) As String
+    Dim n(1 To 5) As Integer
+    Spacchetta v, n: Numeri = n(1) & sep & n(2) & sep & n(3) & sep & n(4) & sep & n(5)
+End Function
+
+Private Sub Ordina(n() As Integer)
+    Dim i As Integer, j As Integer, t As Integer
+    For i = 2 To 5
+        t = n(i): j = i - 1
+        Do While j >= 1
+            If n(j) <= t Then Exit Do
+            n(j + 1) = n(j): j = j - 1
+        Loop
+        n(j + 1) = t
+    Next
+End Sub
+
+Private Function Validi(n() As Integer) As Boolean
+    Validi = n(1) >= 1 And n(5) <= 90 And n(1) < n(2) And n(2) < n(3) And n(3) < n(4) And n(4) < n(5)
+End Function
+
+Private Function PrimoNumero(ByVal s As String) As Integer
+    Dim i As Integer
+    For i = 1 To Len(s)
+        If Mid$(s, i, 1) Like "#" Then PrimoNumero = Val(Left$(Mid$(s, i), 3)): Exit Function
+    Next
+End Function
+
+' Giorno (contato da G0) della prima data gg/mm/aaaa nel testo, 0 se non c'è
+Private Function DataNelTesto(ByVal s As String) As Long
+    Dim i As Integer, d As Date
+    ' data corta gg/mm/aa, come nel foglio ULTIME_ESTRAZIONI
+    If Trim$(s) Like "##/##/##" Then s = Left$(Trim$(s), 6) & "20" & Right$(Trim$(s), 2)
+    For i = 1 To Len(s) - 9
+        If Mid$(s, i, 10) Like "##[/.-]##[/.-]####" Then
+            If Val(Mid$(s, i + 3, 2)) <= 12 And Val(Mid$(s, i + 3, 2)) > 0 And Val(Mid$(s, i, 2)) > 0 And Val(Mid$(s, i, 2)) < 32 Then
+                d = DateSerial(Val(Mid$(s, i + 6, 4)), Val(Mid$(s, i + 3, 2)), Val(Mid$(s, i, 2)))
+                If Day(d) = Val(Mid$(s, i, 2)) And CLng(d) > G0 And CLng(d) < G0 + GMAX Then DataNelTesto = CLng(d) - G0
+            End If
+            Exit Function
+        End If
+    Next
+End Function
+
+' Tiene aperto il riferimento al gestore: una TableDef presa da CurrentDb perde subito il suo database
+Private Function Base() As DAO.Database
+    If mDb Is Nothing Then Set mDb = CurrentDb
+    Set Base = mDb
+End Function
+
+Private Function HaCampo(t As DAO.TableDef, ByVal nome As String) As Boolean
+    Dim f As DAO.Field
+    For Each f In t.Fields: If StrComp(f.Name, nome, vbTextCompare) = 0 Then HaCampo = True: Exit Function
+    Next
+End Function
+
+' Apre l'archivio dove sta davvero la tabella collegata: scrivere lì è molto più veloce
+Private Function Dietro(ByVal tb As String, nome As String) As DAO.Database
+    Dim t As DAO.TableDef
+    DBEngine.SetOption dbMaxLocksPerFile, 3000000
+    Set t = Base.TableDefs(tb): nome = t.SourceTableName
+    Set Dietro = DBEngine.Workspaces(0).OpenDatabase(Mid$(t.Connect, InStr(t.Connect, "DATABASE=") + 9))
+End Function
+
+' Copia gli archivi prima di cambiarli: tutti per la correzione, solo le estrazioni per il caricamento (il resto si ricalcola)
+Private Function Salvataggio(ByVal tutto As Boolean) As String
+    Dim fs As Object, dove As String, t As Variant, f As String, radice As String
+    Set fs = CreateObject("Scripting.FileSystemObject")
+    f = Mid$(Base.TableDefs("TbDATI").Connect, 11): radice = fs.GetParentFolderName(fs.GetParentFolderName(f))
+    dove = radice: If fs.FolderExists(radice & "_SOLO_PC") Then dove = radice & "_SOLO_PC" ' salvataggi fuori dalla cartella di GitHub
+    dove = dove & "\SALVATAGGI": If Not fs.FolderExists(dove) Then fs.CreateFolder dove
+    dove = dove & "\UFFICIALE_" & Format(Now(), "yyyymmdd_hhnnss"): fs.CreateFolder dove
+    For Each t In Array("TbDATI", "TbAMB_CODICI", "TbAMB_ARCHIVIO", "TbAMB_ARCHIVIO_NON_ESTRATTI", "TbTERN_CODICI", "TbTERN_ARCHIVIO", "TbTERN_ARCHIVIO_NON_ESTRATTI", "TbQUAT_CODICI", "TbQUAT_ARCHIVIO", "TbQUAT_ARCHIVIO_NON_ESTRATTI", "TERN_Tb20_ARCHIVIO_BASI_1e2", "QUAT_Tb20_ARCHIVIO_BASI_1e2e3")
+        f = Mid$(Base.TableDefs(t).Connect, 11)
+        Avanza 8, "salvo una copia di " & fs.GetFileName(f): fs.CopyFile f, dove & "\", True
+        If Not tutto Then Exit For
+    Next
+    Salvataggio = "Copia di prima: " & dove
+End Function
+
+Private Function ScegliExcel() As String
+    Dim d As Object, i As Integer
+    Set d = Application.FileDialog(3)
+    d.Title = "Scegli uno o più file Excel con le estrazioni": d.AllowMultiSelect = True: d.InitialFileName = Cartella() & "\EXCEL\"
+    d.Filters.Clear: d.Filters.Add "Excel", "*.xlsx;*.xls"
+    If d.Show Then For i = 1 To d.SelectedItems.Count: ScegliExcel = ScegliExcel & IIf(i > 1, "|", "") & d.SelectedItems(i): Next
+End Function
+
+Private Function Cartella() As String
+    Cartella = Param("CARTELLA")
+End Function
+
+Public Function Param(ByVal campo As String) As Variant
+    Param = CurrentDb.OpenRecordset("SELECT [" & campo & "] FROM UFF_TbPARAM", dbOpenSnapshot).Fields(0).Value
+End Function
+
+Private Sub Scrivi(ByVal campo As String, ByVal v As Variant)
+    Dim rs As DAO.Recordset
+    Set rs = CurrentDb.OpenRecordset("UFF_TbPARAM", dbOpenDynaset): rs.Edit: rs.Fields(campo) = v: rs.Update: rs.Close
+End Sub
+
+' ---------------------------------------------------------------- OROLOGIO E AVANZAMENTO
+Private Sub Avvio(ByVal cosa As String)
+    mInizio = Now(): mPasso = cosa: mOccupato = True: gsxStop_procedura = ""
+    DBEngine.SetOption dbMaxLocksPerFile, 3000000
+    DoCmd.Hourglass True
+    Avanza 0, "inizio"
+End Sub
+
+Public Sub Avanza(ByVal perc As Double, ByVal cosa As String)
+    Dim f As Object
+    If perc < 0 Then perc = 0
+    If perc > 100 Then perc = 100
+    ATT_Passo cosa, perc
+    Set f = Pannello()
+    If Not f Is Nothing Then
+        f!LBL_ORA.Caption = Format(Now(), "hh:nn:ss")
+        f!LBL_STATO.Caption = mPasso & ": " & cosa
+        f!LBL_TEMPO.Caption = "Iniziato alle " & Format(mInizio, "hh:nn:ss") & "   passati " & Format(Now() - mInizio, "nn:ss") & "   " & Format(perc, "0") & " %"
+        f!BOX_BARRA.Width = 60 + (f!BOX_FONDO.Width - 60) * perc / 100
+        f.Repaint
+    End If
+    DoEvents
+    If gsxStop_procedura = "Stop Procedura" And perc < 100 Then gsxStop_procedura = "": Err.Raise FERMATO, , "fermata con Stop Proc."
+End Sub
+
+Private Sub Chiusura(ByVal s As String)
+    On Error Resume Next
+    DoCmd.Hourglass False
+    mOccupato = False: gsxStop_procedura = ""
+    Scrivi "ULT_MESSAGGIO", Left$(Format(Now(), "dd/mm/yyyy hh:nn") & "  " & mPasso & vbCrLf & s, 4000)
+    Avanza 100, "finito"
+End Sub
+
+Private Function Pannello() As Object
+    On Error Resume Next
+    Set Pannello = Forms("AAGESTFrm01_N01_GESTIONI")!SottForm_Pg_01.Form
+    If Not Pannello Is Nothing Then If Pannello.Name <> "UFF_Frm01_S01_CONTROLLO" Then Set Pannello = Nothing
+End Function
+
+Private Sub SalvaMaschera()
+    Dim f As Object
+    Set f = Pannello(): If f Is Nothing Then Exit Sub
+    If f.Dirty Then f.Dirty = False
+End Sub
+
+Private Sub RinfrescaMaschera()
+    Dim f As Object, k As Integer
+    On Error Resume Next
+    Set f = Pannello(): If f Is Nothing Then Exit Sub
+    f.Requery: f!SOT_RIEPILOGO.Form.Requery
+    f.Parent!SottForm_Pg_04.Form!LST_ANNI.Requery: f.Parent!SottForm_Pg_04.Form!LST_CONCORSI.Requery
+    For k = 2 To 4: f.Parent.Controls("SottForm_Pg_0" & k).Form.Requery: Next
+End Sub
+
+Private Sub VaiPagina(ByVal n As Integer)
+    On Error Resume Next
+    Forms("AAGESTFrm01_N01_GESTIONI")!TabCtl_01 = n
+End Sub
+
+' Il gestore ricorda il pulsante premuto per evitare il doppio clic: qui lo si libera solo a lavoro finito
+Private Sub LiberaPulsante()
+    On Error Resume Next
+    CurrentDb.Execute "UPDATE GEST_Tb01_N01_PARAM_OGGETTI_TMP SET TIPOGGETTO='oggetto Cancellato'"
+End Sub

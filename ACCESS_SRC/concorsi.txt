@@ -1,0 +1,38 @@
+Private Sub LST_ANNI_AfterUpdate()
+    Dim s As String
+    s = "SELECT ESTRAZIONE, NRO_ANNO, Format(ESTRAZIONE,'dd/mm/yyyy'), RUOTE & '/' & RUOTE_UFF, ESITO FROM UFF_TbCONCORSI WHERE ANNO=" & Nz(Me!LST_ANNI, 0)
+    If Nz(Me!CHK_KO, False) Then s = s & " AND ESITO<>'OK'"
+    Me!LST_CONCORSI.RowSource = s & " ORDER BY ESTRAZIONE DESC"
+    Me!TXT_ANNO = Me!LST_ANNI
+End Sub
+
+Private Sub CHK_KO_AfterUpdate()
+    LST_ANNI_AfterUpdate
+End Sub
+
+Private Sub LST_CONCORSI_AfterUpdate()
+    Dim d As String, t As String, r As Variant, a As String, u As String, rs As DAO.Recordset, db As DAO.Database
+    If IsNull(Me!LST_CONCORSI) Then Exit Sub
+    Set db = CurrentDb: d = Format(CDate(Me!LST_CONCORSI), "\#mm\/dd\/yyyy\#")
+    t = "RUOTA;NEL TUO ARCHIVIO;UFFICIALE;CONTROLLO"
+    For Each r In Array("BA", "CA", "FI", "GE", "MI", "NA", "PA", "RM", "TO", "VE", "RN")
+        a = "": u = ""
+        Set rs = db.OpenRecordset("SELECT [1ESTR],[2ESTR],[3ESTR],[4ESTR],[5ESTR] FROM TbDATI WHERE ESTRAZIONE=" & d & " AND RUOTA='" & r & "'", dbOpenSnapshot)
+        Do Until rs.EOF: a = a & IIf(a = "", "", " / ") & rs(0) & "-" & rs(1) & "-" & rs(2) & "-" & rs(3) & "-" & rs(4): rs.MoveNext: Loop
+        Set rs = db.OpenRecordset("SELECT N1,N2,N3,N4,N5 FROM TbUFF_ARCHIVIO WHERE ESTRAZIONE=" & d & " AND RUOTA='" & r & "'", dbOpenSnapshot)
+        If Not rs.EOF Then u = rs(0) & "-" & rs(1) & "-" & rs(2) & "-" & rs(3) & "-" & rs(4)
+        If a & u <> "" Then t = t & ";" & r & ";" & IIf(a = "", "(manca)", a) & ";" & IIf(u = "", "(non c'è)", u) & ";" & IIf(a = u, "OK", "DIVERSO")
+    Next
+    Me!LST_RUOTE.RowSource = t
+    Me!TXT_NUM = Me!LST_CONCORSI.Column(1)
+End Sub
+
+Private Sub CMD_PREPARA_Click()
+    Dim s As String
+    If Val(Nz(Me!TXT_ANNO, 0)) = 0 Or Val(Nz(Me!TXT_NUM, 0)) = 0 Then MsgBox "Scrivi l'anno e il numero del concorso.", vbInformation, UFF_TIT: Exit Sub
+    s = Uff_Concorso(Val(Me!TXT_ANNO), Val(Me!TXT_NUM), Me!TXT_DATA)
+    On Error Resume Next
+    Me.Parent!SottForm_Pg_03.Form.Requery
+    If InStr(s, "Carica Nuove") > 0 Then Me.Parent!TabCtl_01 = 2
+    MsgBox s, vbInformation, UFF_TIT
+End Sub

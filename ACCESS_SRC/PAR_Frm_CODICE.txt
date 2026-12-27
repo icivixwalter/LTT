@@ -1,0 +1,76 @@
+' PARAMETRI DELLE DATE: le due caselle in alto cambiano tutti i tipi, le righe sotto un tipo solo. Si scrive solo con Salva
+Private mD As Variant                ' tutte le date di estrazione, in ordine
+
+Private Sub Form_Load()
+    Dim r As DAO.Recordset, i As Long
+    Set r = CurrentDb.OpenRecordset("SELECT ESTRAZIONE FROM TbDATI_ORDINATI GROUP BY ESTRAZIONE ORDER BY ESTRAZIONE", dbOpenSnapshot)
+    r.MoveLast: i = r.RecordCount: r.MoveFirst
+    mD = r.GetRows(i): r.Close
+    For i = 0 To 4
+        Me("DAL_" & i) = DLookup(PAR_Campo(i) & "_DATA_INIZ", "UTIL_Tb10_PARAM_LOTTO_TMP")
+        Me("AL_" & i) = DLookup(PAR_Campo(i) & "_DATA_FIN", "UTIL_Tb10_PARAM_LOTTO_TMP")
+        Conta i
+    Next
+    Me!LBL_ARCHIVIO.Caption = "In archivio: dal " & Format$(mD(0, 0), "dd/mm/yyyy") & " al " & Format$(mD(0, UBound(mD, 2)), "dd/mm/yyyy") & ", " & (UBound(mD, 2) + 1) & " estrazioni"
+End Sub
+
+' Quante estrazioni ci sono nel periodo di una riga
+Private Sub Conta(ByVal i As Long)
+    Dim k As Long, n As Long
+    If IsDate(Me("DAL_" & i)) And IsDate(Me("AL_" & i)) Then
+        For k = 0 To UBound(mD, 2)
+            If mD(0, k) >= CDate(Me("DAL_" & i)) And mD(0, k) <= CDate(Me("AL_" & i)) Then n = n + 1
+        Next
+    End If
+    Me("N_" & i) = n
+    Me("N_" & i).ForeColor = IIf(n = 0, vbRed, vbBlack)
+End Sub
+
+' Data cambiata: si porta al giorno di estrazione piu' vicino; in alto si copia in tutte le righe
+Public Function Cambiata(ByVal sNome As String)
+    Dim p() As String, i As Long
+    p = Split(sNome, "_")
+    If IsNull(Me(sNome)) Then Exit Function
+    If Not IsDate(Me(sNome)) Then MsgBox "Scrivi una data, per esempio 07/01/1939.", vbExclamation, "PARAMETRI": Me(sNome) = Null: Exit Function
+    Me(sNome) = PAR_Vicina(CDate(Me(sNome)), p(0) = "DAL")
+    If p(1) = "T" Then
+        For i = 0 To 4: Me(p(0) & "_" & i) = Me(sNome): Conta i: Next
+    Else
+        Conta CLng(p(1))
+    End If
+End Function
+
+Public Sub CMD_TUTTO_Click()
+    Me!DAL_T = mD(0, 0): Cambiata "DAL_T"
+    Me!AL_T = mD(0, UBound(mD, 2)): Cambiata "AL_T"
+End Sub
+
+Public Sub CMD_OGGI_Click()
+    Me!AL_T = mD(0, UBound(mD, 2)): Cambiata "AL_T"
+End Sub
+
+Public Sub CMD_SALVA_Click()
+    Dim i As Long, F As Form
+    On Error GoTo ERR_
+    If PAR_InCorso() Then MsgBox "C'" & Chr$(232) & " un controllo in corso: le date si salvano alla fine.", vbInformation, "PARAMETRI": Exit Sub
+    For i = 0 To 4
+        If Me("N_" & i) = 0 Then MsgBox "Il periodo di " & Me("LBL_" & i).Caption & " non contiene estrazioni: controlla le date.", vbExclamation, "PARAMETRI": Exit Sub
+    Next
+    For i = 0 To 4: PAR_SalvaTipo i, PAR_Vicina(CDate(Me("DAL_" & i)), True), PAR_Vicina(CDate(Me("AL_" & i)), False): Next
+    PAR_Sblocca
+    Set F = PAR_Maschera()
+    If Not F Is Nothing Then PAR_MostraDate F
+    DoCmd.Close acForm, Me.Name
+    Exit Sub
+ERR_:
+    MsgBox Err.Description, vbExclamation, "PARAMETRI"
+End Sub
+
+Public Sub CMD_CHIUDI_Click()
+    DoCmd.Close acForm, Me.Name
+End Sub
+
+' Chiudendo, il pulsante Parametri Estraz. si puo' premere di nuovo
+Private Sub Form_Unload(Cancel As Integer)
+    PAR_Sblocca
+End Sub
